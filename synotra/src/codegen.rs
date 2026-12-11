@@ -12,17 +12,19 @@ pub struct Codegen<'a> {
     locals_map: HashMap<String, usize>,
     next_local_id: usize,
     current_actor: String,
+    fields: &'a [String],
     symbols: &'a SymbolTable,
 }
 
 impl<'a> Codegen<'a> {
-    pub fn new(actor_name: String, symbols: &'a SymbolTable) -> Self {
+    pub fn new(actor_name: String, fields: &'a [String], symbols: &'a SymbolTable) -> Self {
         Codegen {
             blocks: Vec::new(),
             current_block_idx: 0,
             locals_map: HashMap::new(),
             next_local_id: 0,
             current_actor: actor_name,
+            fields,
             symbols,
         }
     }
@@ -85,69 +87,84 @@ impl<'a> Codegen<'a> {
         &mut self.blocks[self.current_block_idx]
     }
 
-    pub fn generate(mut self, func: &FunctionDef, actor_fields: &[FieldDef]) -> IrHandler {
-        // Register params as locals first
-        for p in &func.params {
-            self.get_or_alloc_local(&p.name);
-        }
-
-        // Create entry block
+    pub fn initializer(mut self, params: &[Param], fields: &[&FieldDef]) -> IrHandler {
         self.new_block();
-
-        // Initialize actor fields at the start of each handler
-        for field in actor_fields {
-            let field_local = self.get_or_alloc_local(&field.name);
-            let init_val = self.gen_expr(&field.init);
+        for param in params {
+            let local = self.get_or_alloc_local(&param.name);
             self.current_block_mut()
                 .instrs
-                .push(Instruction::Assign(field_local, init_val));
+                .push(Instruction::StoreState {
+                    field: param.name.clone(),
+                    value: Value::Local(local),
+                });
         }
-
-        for stmt in &func.body.stmts {
-            self.gen_stmt(stmt);
+        for field in fields {
+            let value = self.gen_expr(&field.init);
+            self.current_block_mut()
+                .instrs
+                .push(Instruction::StoreState {
+                    field: field.name.clone(),
+                    value,
+                });
         }
+        self.finish("$init", params)
+    }
 
-        // Ensure terminator
-        if matches!(
-            self.current_block_mut().terminator,
-            Terminator::Jump(999999)
-        ) {
-            // If this is the 'run' handler of the 'main' actor, append an Exit instruction
-            // This allows the user to omit explicit exit() calls
-            if self.current_actor == "main" && func.name == "run" {
-                self.current_block_mut().instrs.push(Instruction::Exit);
+    pub fn generate(mut self, func: &FunctionDef) -> IrHandler {
+        for param in &func.params {
+            self.get_or_alloc_local(&param.name);
+        }
+        self.new_block();
+        self.block(&func.body);
+        self.finish(&func.name, &func.params)
+    }
+
+    fn finish(mut self, name: &str, params: &[Param]) -> IrHandler {
+        for block in &mut self.blocks {
+            if matches!(block.terminator, Terminator::Jump(999999)) {
+                block.terminator = Terminator::Return(None);
             }
-
-            self.current_block_mut().terminator = Terminator::Return(None);
         }
-
         IrHandler {
-            name: func.name.clone(),
-            params: func
-                .params
+            name: name.to_owned(),
+            params: params
                 .iter()
-                .map(|p| {
-                    let type_name = match &p.ty {
-                        Type::UserDefined(name) => name.clone(),
-                        Type::Int => "Int".to_string(),
-                        Type::String => "String".to_string(),
-                        Type::Bool => "Bool".to_string(),
-                        Type::Unit => "Unit".to_string(),
-                        _ => format!("{:?}", p.ty),
-                    };
-                    (p.name.clone(), type_name)
-                })
+                .map(|p| (p.name.clone(), p.ty.name()))
                 .collect(),
             local_count: self.next_local_id,
-            blocks: self.blocks.clone(),
+            blocks: self.blocks,
         }
+    }
+
+    fn block(&mut self, block: &Block) {
+        let saved = self.locals_map.clone();
+        for stmt in &block.stmts {
+            if !matches!(
+                self.current_block_mut().terminator,
+                Terminator::Jump(999999)
+            ) {
+                break;
+            }
+            self.gen_stmt(stmt);
+        }
+        self.locals_map = saved;
+    }
+
+    fn state_field(&self, name: &str) -> bool {
+        !self.locals_map.contains_key(name) && self.fields.iter().any(|field| field == name)
+    }
+
+    fn declare(&mut self, name: &str) -> usize {
+        let local = self.alloc_temp();
+        self.locals_map.insert(name.to_owned(), local);
+        local
     }
 
     fn gen_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let(name, _, expr) => {
                 let val = self.gen_expr(expr);
-                let idx = self.get_or_alloc_local(name);
+                let idx = self.declare(name);
                 self.current_block_mut()
                     .instrs
                     .push(Instruction::Assign(idx, val));
@@ -166,20 +183,41 @@ impl<'a> Codegen<'a> {
                         _ => Value::ConstInt(0), // Fallback default
                     }
                 };
-                let idx = self.get_or_alloc_local(name);
+                let idx = self.declare(name);
                 self.current_block_mut()
                     .instrs
                     .push(Instruction::Assign(idx, val));
             }
             StmtKind::Assign(name, expr) => {
                 let val = self.gen_expr(expr);
+                if self.state_field(name) {
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::StoreState {
+                            field: name.clone(),
+                            value: val,
+                        });
+                    return;
+                }
                 let idx = self.get_or_alloc_local(name);
                 self.current_block_mut()
                     .instrs
                     .push(Instruction::Assign(idx, val));
             }
             StmtKind::AssignIndex(name, index, value) => {
-                let collection_idx = self.get_or_alloc_local(name);
+                let field = self.state_field(name);
+                let collection_idx = if field {
+                    let result = self.alloc_temp();
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::LoadState {
+                            result,
+                            field: name.clone(),
+                        });
+                    result
+                } else {
+                    self.get_or_alloc_local(name)
+                };
                 let index_val = self.gen_expr(index);
                 let value_val = self.gen_expr(value);
 
@@ -191,6 +229,14 @@ impl<'a> Codegen<'a> {
                     index: index_idx,
                     value: value_idx,
                 });
+                if field {
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::StoreState {
+                            field: name.clone(),
+                            value: Value::Local(collection_idx),
+                        });
+                }
             }
             StmtKind::Expr(expr) => {
                 self.gen_expr(expr);
@@ -217,9 +263,7 @@ impl<'a> Codegen<'a> {
 
                 // Then block
                 self.switch_to_block(then_idx);
-                for s in &then_block.stmts {
-                    self.gen_stmt(s);
-                }
+                self.block(then_block);
                 // Jump to merge if no explicit return
                 if matches!(
                     self.current_block_mut().terminator,
@@ -231,9 +275,7 @@ impl<'a> Codegen<'a> {
                 // Else block
                 if let Some(else_block) = else_block {
                     self.switch_to_block(else_idx);
-                    for s in &else_block.stmts {
-                        self.gen_stmt(s);
-                    }
+                    self.block(else_block);
                     // Jump to merge if no explicit return
                     if matches!(
                         self.current_block_mut().terminator,
@@ -262,10 +304,13 @@ impl<'a> Codegen<'a> {
 
                 // Body
                 self.switch_to_block(body_idx);
-                for s in &body.stmts {
-                    self.gen_stmt(s);
+                self.block(body);
+                if matches!(
+                    self.current_block_mut().terminator,
+                    Terminator::Jump(999999)
+                ) {
+                    self.current_block_mut().terminator = Terminator::Jump(header_idx);
                 }
-                self.current_block_mut().terminator = Terminator::Jump(header_idx);
 
                 // Exit
                 self.switch_to_block(exit_idx);
@@ -277,7 +322,13 @@ impl<'a> Codegen<'a> {
 
                 // Init
                 let start_val = self.gen_expr(start);
-                let iter_idx = self.get_or_alloc_local(iter);
+                let end_value = self.gen_expr(end);
+                let end_idx = self.alloc_temp();
+                self.current_block_mut()
+                    .instrs
+                    .push(Instruction::Assign(end_idx, end_value));
+                let saved = self.locals_map.clone();
+                let iter_idx = self.declare(iter);
                 self.current_block_mut()
                     .instrs
                     .push(Instruction::Assign(iter_idx, start_val));
@@ -290,11 +341,7 @@ impl<'a> Codegen<'a> {
 
                 // Header: iter < end
                 self.switch_to_block(header_idx);
-                let end_val = self.gen_expr(end);
-                // For simplicity re-eval end expression (might be side-effecty, but usually const/var).
-                // Better: var _end = end;
-                // Let's stick to simple re-eval or assume it's a var/const for now.
-
+                let end_val = Value::Local(end_idx);
                 let iter_val = Value::Local(iter_idx);
                 let cond_res = self.alloc_temp();
                 self.current_block_mut().instrs.push(Instruction::BinOp {
@@ -308,31 +355,39 @@ impl<'a> Codegen<'a> {
 
                 // Body
                 self.switch_to_block(body_idx);
-                for s in &body.stmts {
-                    self.gen_stmt(s);
+                self.block(body);
+
+                if matches!(
+                    self.current_block_mut().terminator,
+                    Terminator::Jump(999999)
+                ) {
+                    // Increment
+                    let inc_res = self.alloc_temp();
+                    self.current_block_mut().instrs.push(Instruction::BinOp {
+                        result: inc_res,
+                        op: "add".to_string(),
+                        lhs: Value::Local(iter_idx),
+                        rhs: Value::ConstInt(1),
+                    });
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::Assign(iter_idx, Value::Local(inc_res)));
+
+                    self.current_block_mut().terminator = Terminator::Jump(header_idx);
                 }
-
-                // Increment
-                let inc_res = self.alloc_temp();
-                self.current_block_mut().instrs.push(Instruction::BinOp {
-                    result: inc_res,
-                    op: "add".to_string(),
-                    lhs: Value::Local(iter_idx),
-                    rhs: Value::ConstInt(1),
-                });
-                self.current_block_mut()
-                    .instrs
-                    .push(Instruction::Assign(iter_idx, Value::Local(inc_res)));
-
-                self.current_block_mut().terminator = Terminator::Jump(header_idx);
-
+                self.locals_map = saved;
                 // Exit
                 self.switch_to_block(exit_idx);
             }
             StmtKind::ForEach(iter, collection, body) => {
                 // 1. Evaluate collection
                 let col_val = self.gen_expr(collection);
-                let col_idx = self.value_to_local_idx(col_val);
+                let col_idx = self.alloc_temp();
+                self.current_block_mut().instrs.push(Instruction::CallPure {
+                    result: col_idx,
+                    func: "$iteration".into(),
+                    args: vec![col_val],
+                });
 
                 // 2. Init index = 0
                 let idx_idx = self.alloc_temp();
@@ -375,7 +430,8 @@ impl<'a> Codegen<'a> {
                 self.switch_to_block(body_idx);
 
                 // var iter = col.get(idx)
-                let iter_local = self.get_or_alloc_local(iter);
+                let saved = self.locals_map.clone();
+                let iter_local = self.declare(iter);
                 self.current_block_mut()
                     .instrs
                     .push(Instruction::CallMethod {
@@ -386,24 +442,27 @@ impl<'a> Codegen<'a> {
                     });
 
                 // Body stmts
-                for s in &body.stmts {
-                    self.gen_stmt(s);
+                self.block(body);
+
+                if matches!(
+                    self.current_block_mut().terminator,
+                    Terminator::Jump(999999)
+                ) {
+                    // Increment index
+                    let inc_res = self.alloc_temp();
+                    self.current_block_mut().instrs.push(Instruction::BinOp {
+                        result: inc_res,
+                        op: "add".to_string(),
+                        lhs: Value::Local(idx_idx),
+                        rhs: Value::ConstInt(1),
+                    });
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::Assign(idx_idx, Value::Local(inc_res)));
+
+                    self.current_block_mut().terminator = Terminator::Jump(header_idx);
                 }
-
-                // Increment index
-                let inc_res = self.alloc_temp();
-                self.current_block_mut().instrs.push(Instruction::BinOp {
-                    result: inc_res,
-                    op: "add".to_string(),
-                    lhs: Value::Local(idx_idx),
-                    rhs: Value::ConstInt(1),
-                });
-                self.current_block_mut()
-                    .instrs
-                    .push(Instruction::Assign(idx_idx, Value::Local(inc_res)));
-
-                self.current_block_mut().terminator = Terminator::Jump(header_idx);
-
+                self.locals_map = saved;
                 // Exit
                 self.switch_to_block(exit_idx);
             }
@@ -413,10 +472,21 @@ impl<'a> Codegen<'a> {
         match &expr.kind {
             ExprKind::Literal(lit) => match lit {
                 Literal::Int(i) => Value::ConstInt(*i),
+                Literal::Float64(bits) => Value::ConstFloat64(*bits),
                 Literal::String(s) => Value::ConstString(s.clone()),
-                Literal::Bool(b) => Value::ConstInt(if *b { 1 } else { 0 }), // Bool as int
+                Literal::Bool(b) => Value::ConstBool(*b),
             },
             ExprKind::Variable(name) => {
+                if self.state_field(name) {
+                    let result = self.alloc_temp();
+                    self.current_block_mut()
+                        .instrs
+                        .push(Instruction::LoadState {
+                            result,
+                            field: name.clone(),
+                        });
+                    return Value::Local(result);
+                }
                 let idx = self.get_or_alloc_local(name);
                 Value::Local(idx)
             }
@@ -464,7 +534,9 @@ impl<'a> Codegen<'a> {
             ExprKind::Call(target, method, args) => {
                 // Handle static calls for collections (e.g. List.new())
                 if let ExprKind::Variable(name) = &target.kind {
-                    if name == "List" || name == "MutableMap" || name == "MutableSet" {
+                    if method == "new"
+                        && matches!(name.as_str(), "List" | "MutableMap" | "MutableSet")
+                    {
                         let func_name = format!("{}.{}", name, method);
                         let res = self.alloc_temp();
                         self.current_block_mut().instrs.push(Instruction::CallPure {
@@ -476,94 +548,66 @@ impl<'a> Codegen<'a> {
                     }
                 }
 
-                // Check if IO functions first (print, println, exit)
-                let func_name = method.clone();
-                if func_name == "print" || func_name == "println" {
-                    let arg_vals: Vec<Value> = args.iter().map(|a| self.gen_expr(a)).collect();
-                    let res = self.alloc_temp();
-                    self.current_block_mut().instrs.push(Instruction::CallIo {
-                        result: res,
-                        func: func_name,
-                        args: arg_vals,
-                    });
-                    return Value::Local(res);
-                } else if func_name == "exit" {
+                let global = matches!(&target.kind, ExprKind::Variable(name) if name == "$scope");
+                if global && method == "exit" {
                     self.current_block_mut().instrs.push(Instruction::Exit);
                     return Value::ConstInt(0);
                 }
-
-                // Check if this is a local function call (target is a variable, not an object)
-                if let ExprKind::Variable(_func_name) = &target.kind {
-                    // This is a pure function call like add(5, 3)
-                    let arg_vals: Vec<Value> = args.iter().map(|a| self.gen_expr(a)).collect();
-                    let res = self.alloc_temp();
-
-                    self.current_block_mut().instrs.push(Instruction::CallPure {
-                        result: res,
-                        func: method.clone(),
-                        args: arg_vals,
-                    });
-                    return Value::Local(res);
+                if global || method == "askAsync" {
+                    let mut values = Vec::new();
+                    if !global {
+                        values.push(self.gen_expr(target));
+                    }
+                    values.extend(args.iter().map(|a| self.gen_expr(a)));
+                    let result = self.alloc_temp();
+                    let func = method.clone();
+                    let io = crate::builtins::is_io(method)
+                        || self.symbols.io_function(&self.current_actor, method);
+                    let instruction = if io {
+                        Instruction::CallIo {
+                            result,
+                            func,
+                            args: values,
+                        }
+                    } else {
+                        Instruction::CallPure {
+                            result,
+                            func,
+                            args: values,
+                        }
+                    };
+                    self.current_block_mut().instrs.push(instruction);
+                    return Value::Local(result);
                 }
 
-                // Check if this is a collection method (comes after local function check)
-                let collection_methods = [
-                    "add",
-                    "get",
-                    "size",
-                    "isEmpty",
-                    "put",
-                    "remove",
-                    "containsKey",
-                    "contains",
-                    "keys",
-                    "values",
-                    "entrySet",
-                    "key",
-                    "value",
-                    "addAll",
-                    "putAll",
-                    "clear",
-                ];
-
-                if collection_methods.contains(&method.as_str()) {
-                    // Collection method call - requires target to be a local variable (or temp)
-                    let target_val = self.gen_expr(target);
-
-                    if let Value::Local(target_idx) = target_val {
-                        let arg_vals: Vec<Value> = args.iter().map(|a| self.gen_expr(a)).collect();
-                        let res = self.alloc_temp();
-
-                        self.current_block_mut()
-                            .instrs
-                            .push(Instruction::CallMethod {
-                                result: res,
-                                target: target_idx,
-                                method: method.clone(),
-                                args: arg_vals,
-                            });
-                        return Value::Local(res);
-                    } else {
-                        // If target is not a local (e.g. constant or future), we can't mutate it easily via CallMethod
-                        // For now, assume target is always resolved to a Local by gen_expr
-                        // If gen_expr returns a Const, we can't mutate it anyway.
-                        println!("Warning: Collection method called on non-local value");
+                let target_value = self.gen_expr(target);
+                let target_idx = self.value_to_local_idx(target_value);
+                let args = args.iter().map(|a| self.gen_expr(a)).collect();
+                let result = self.alloc_temp();
+                self.current_block_mut()
+                    .instrs
+                    .push(Instruction::CallMethod {
+                        result,
+                        target: target_idx,
+                        method: method.clone(),
+                        args,
+                    });
+                if matches!(
+                    method.as_str(),
+                    "add" | "put" | "remove" | "clear" | "addAll" | "putAll"
+                ) {
+                    if let ExprKind::Variable(name) = &target.kind {
+                        if self.state_field(name) {
+                            self.current_block_mut()
+                                .instrs
+                                .push(Instruction::StoreState {
+                                    field: name.clone(),
+                                    value: Value::Local(target_idx),
+                                });
+                        }
                     }
                 }
-
-                // Generate target value (for instance methods)
-                let _ = self.gen_expr(target); // Evaluate target for side effects if any
-                let arg_vals: Vec<Value> = args.iter().map(|a| self.gen_expr(a)).collect();
-                let res = self.alloc_temp();
-
-                // Default to CallPure
-                self.current_block_mut().instrs.push(Instruction::CallPure {
-                    result: res,
-                    func: method.clone(),
-                    args: arg_vals,
-                });
-
-                Value::Local(res)
+                Value::Local(result)
             }
             ExprKind::Ask { target, message } => {
                 let target_val = self.gen_expr(target);
@@ -583,7 +627,7 @@ impl<'a> Codegen<'a> {
                 let arg_values: Vec<Value> = args.iter().map(|arg| self.gen_expr(arg)).collect();
 
                 // Allocate local for the result ActorRef
-                let result_idx = self.get_or_alloc_local(&format!("_ref_{}", actor_type));
+                let result_idx = self.alloc_temp();
 
                 // Emit Spawn instruction
                 self.current_block_mut().instrs.push(Instruction::Spawn {
@@ -607,7 +651,7 @@ impl<'a> Codegen<'a> {
             }
             ExprKind::FieldAccess(target, field_name) => {
                 let target_val = self.gen_expr(target);
-                let result_idx = self.get_or_alloc_local(&format!("_field_{}", field_name));
+                let result_idx = self.alloc_temp();
 
                 self.current_block_mut().instrs.push(Instruction::GetField {
                     result: result_idx,
@@ -641,7 +685,7 @@ impl<'a> Codegen<'a> {
                 }
 
                 // Allocate local for the result
-                let result_idx = self.get_or_alloc_local(&format!("_msg_{}", name));
+                let result_idx = self.alloc_temp();
 
                 // Emit CreateMessage instruction with field pairs
                 self.current_block_mut()

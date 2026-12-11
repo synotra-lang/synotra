@@ -1,0 +1,25 @@
+{
+  "id": "stateful-computation-v1",
+  "spec_version": 1,
+  "objective": "Compile Synotra actors that submit immutable CPU tasks, adopt eligible results, checkpoint, restore and replay, then place the same tasks on TCP workers.",
+  "depends_on": [],
+  "contracts": ["docs/ai-dev/runtime-design.md"],
+  "allowed_paths": [".gitignore", "synotra", "syvm", "scripts", "tests", "example/stateful", "docs", "README.md", "SYNTAX_SPEC.md", "CRITICAL_GAPS.md", "run.sh"],
+  "acceptance": [
+    "Compile typed request, response, pure function and nominal routing cases through actual Synotra source.",
+    "Run isolated, bounded actor turns, test progress during awaits, and deliver a task terminal result once.",
+    "Compute real vectors and matrix-vector products on immutable float buffers and observe two TCP worker identities.",
+    "Persist a drained machine, recover in a fresh process, and verify replay with a comparison output sink.",
+    "Check interruption, corruption, old identity, cancellation, capacity, deadlines and finite worker retry.",
+    "Run the many-actor measurement and record machine, threads, memory, wait, elapsed time and transferred bytes."
+  ],
+  "checks": [
+    {"name": "build", "argv": ["cargo","build","--workspace"], "timeout_seconds": 180},
+    {"name": "unit", "argv": ["cargo","test","--workspace"], "timeout_seconds": 180},
+    {"name": "system", "argv": ["python3","tests/system.py"], "timeout_seconds": 180},
+    {"name": "lifecycle", "argv": ["python3","tests/lifecycle.py"], "timeout_seconds": 180},
+    {"name": "benchmark", "argv": ["python3","scripts/actor_bench.py","--bin-dir","target/debug","--actors","5000"], "timeout_seconds": 120}
+  ],
+  "return_to_architect_if": ["A passing runtime would require mutable actor capture or replaying live output effects"],
+  "max_check_runs": 4
+}

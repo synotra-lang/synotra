@@ -99,6 +99,9 @@ pub struct ModuleDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     Int,
+    Float32,
+    Float64,
+    Buffer,
     String,
     Bool,
     Unit, // For IO functions - no actual value
@@ -170,6 +173,7 @@ pub enum ExprKind {
 #[derive(Debug, Clone)]
 pub enum Literal {
     Int(i64),
+    Float64(u64),
     String(String),
     Bool(bool),
 }
@@ -186,4 +190,31 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+}
+
+impl Type {
+    pub fn name(&self) -> String {
+        match self {
+            Type::UserDefined(name) => name.clone(),
+            Type::Generic(name, args) => format!(
+                "{}<{}>",
+                name,
+                args.iter().map(Type::name).collect::<Vec<_>>().join(",")
+            ),
+            Type::ActorRef(actor) => format!("ActorRef<{}>", actor.name()),
+            other => format!("{other:?}"),
+        }
+    }
+
+    pub fn numeric(&self) -> bool {
+        matches!(self, Type::Int | Type::Float32 | Type::Float64)
+    }
+
+    pub fn generic(name: &str, args: Vec<Type>) -> Type {
+        Type::Generic(name.to_owned(), args)
+    }
+
+    pub fn contains_future(&self) -> bool {
+        matches!(self, Type::Generic(name, args) if name == "Future" || args.iter().any(Type::contains_future))
+    }
 }

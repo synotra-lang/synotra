@@ -1,0 +1,19 @@
+data message Launch(val count: Int)
+data message Work(val sequence: Int)
+
+actor Counter() {
+    var sum: Int = 0
+    io fun receive(msg: Work) {
+        sum = sum + msg.sequence
+    }
+}
+
+actor main() {
+    io fun run() {}
+    io fun bench(msg: Launch) {
+        for (i in 0..msg.count) {
+            val counter = spawn(Counter)
+            counter.send(Work(i))
+        }
+    }
+}

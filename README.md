@@ -1,17 +1,8 @@
 # Synotra
 
-**Synotra** is a concurrent, actor-based programming language with built-in support for message passing and strong type safety.
+Synotra compiles `.sy` programs to JSON intermediate representation (`.syi`). The Rust VM schedules actors on a configurable set of threads. An actor can send typed requests, suspend a handler while awaiting a reply, and submit immutable numeric inputs to local CPU threads or a separate TCP worker. Only the owning actor's handler can commit its fields.
 
-## Features
-
-✨ **Actor-Based Concurrency** - Lightweight actors with message passing  
-⚡ **True Multi-Core Parallelism** - Harness multiple CPU cores efficiently  
-� **Single Writer Principle** - Each actor owns and modifies only its own state  
-�📦 **Data Messages** - Type-safe message definitions with field access  
-🎯 **Dynamic Actor Spawning** - Create actors at runtime  
-💬 **Send & Ask** - Fire-and-forget and request-response messaging  
-🛡️ **IO Safety** - Explicit `io` keyword for side-effecting operations  
-🚀 **High Performance** - Optimized runtime with multi-threading
+The [stateful computation example](example/stateful/observations.sy) processes observations while earlier calculations are outstanding. It demonstrates checking dependencies, dropping stale results and checkpointing a drained controller. The [runtime guide](docs/stateful-runtime.md) covers input, scheduling, cancellation, files, replay and deployment.
 
 ## Quick Start
 
@@ -19,7 +10,7 @@
 
 ```bash
 # Clone the repository
-git clone <repo-url>
+git clone https://github.com/synotra-lang/synotra
 cd synotra
 
 # Build the compiler and VM (release mode for best performance)
@@ -171,9 +162,11 @@ actor main(name: String) {
 
 ### Data Types
 
-- **Primitives**: `Bool`, `Int`, `String`
+- **Primitives**: `Bool`, `Int`, `Float32`, `Float64`, `String`
+- **Numeric data**: homogeneous arrays and immutable rectangular CPU buffers
+- **Tagged values**: `Option<T>`, `Result<T, String>` and checked accessors
 - **Messages**: User-defined via `data message`
-- **Actors**: `ActorRef<MessageType>`
+- **Actors**: `ActorRef<ActorType>`
 
 ### Control Flow
 
@@ -227,76 +220,58 @@ synotra/
 ├── syvm/              # Virtual Machine
 │   ├── src/
 │   │   ├── bytecode.rs   # IR data structures
-│   │   ├── actor.rs      # Actor runtime & execution
-│   │   ├── runtime.rs    # Scheduler & multi-threading
-│   │ │   └── main.rs       # CLI entry point
+│   │   ├── actor.rs      # Resumable VM frames and value operations
+│   │   ├── runtime.rs    # Scheduler, mailboxes, timers and completion
+│   │   ├── compute.rs    # CPU registry and worker transport
+│   │   ├── storage.rs    # Checkpoint and journal files
+│   │   └── main.rs       # CLI entry point
 │   └── Cargo.toml
 ├── example/           # Example programs (.sy files)
 ├── run.sh            # Compile and run script
 └── README.md
 ```
 
-## Architecture
+## Run the stateful sample
 
-### Compilation Pipeline
+Build the compiler and VM with `cargo build --release`. All commands below run from the repository root.
 
+```bash
+target/release/synotra example/stateful/observations.sy
+ir=example/stateful/observations.syi
+target/release/syvm "$ir" --inputs example/stateful/first.json --record run.syj --checkpoint state.syc
+target/release/syvm "$ir" --restore state.syc --inputs example/stateful/next.json --deterministic
+target/release/syvm "$ir" --replay run.syj
+target/release/syvm "$ir" --inputs example/stateful/faults.json --deterministic --mailbox 2
 ```
-.sy source → Lexer → Parser → AST → Semantic Analysis → IR (.syi) → VM
+
+The first two observations arrive at simulation time 10. The two results for version 1 are stale. The actor accepts both results for version 2 and its total reaches 13. After restoring the checkpoint and processing version 3, it has accepted four results and its total is 28. Replay compares the recorded outputs using an in-memory sink.
+
+Run these in separate terminals to distribute one actor's work. Use the workers' reachable IP addresses in the controller command for a LAN deployment. Each machine needs a compatible `syvm` binary with the same CPU registry and model version.
+
+```bash
+target/release/syvm --listen 127.0.0.1:9101 --worker-id left
+target/release/syvm --listen 127.0.0.1:9102 --worker-id right
+target/release/syvm example/stateful/observations.syi --inputs example/stateful/all.json \
+  --remote 127.0.0.1:9101,127.0.0.1:9102 --trace workers.json
 ```
 
-### Type System
+## Verify
 
-- **Type Inference**: Automatic type inference for variables
-- **Message Types**: Structural typing for data messages
-- **IO Safety**: Compile-time enforcement of IO context requirements
+```bash
+cargo test --workspace
+cargo build --workspace
+python3 tests/system.py
+python3 tests/lifecycle.py
+python3 scripts/actor_bench.py --bin-dir target/debug --actors 5000 --workers 2
+```
 
-### Actor Model & Single Writer
+The process tests compile fresh Synotra source, exercise restore and replay, and inject worker failure on real TCP connections. The Linux benchmark samples OS threads and peak RSS, and reads actor count, scheduling delay and transfer bytes from the VM.
 
-- **Isolation**: Each actor has its own private state (fields)
-- **Single Writer**: An actor can only modify its own state, never another actor's
-- **Message Passing**: Actors communicate exclusively through immutable messages
-- **No Shared Memory**: No shared mutable state between actors
-- **Thread Safety**: Each actor runs independently, eliminating data races
+## Scope
 
-### Multi-Core Runtime
+The current controller hosts all stateful actors. The worker protocol accepts registered stateless CPU functions. Actor references are logical IDs within one controller. Recovery is explicit from a completed checkpoint. Reproducible experiments use ordered scheduling, a fixed seed and a recorded input sequence in a matching execution environment.
 
-- **Thread-per-Actor**: Each spawned actor runs on a dedicated OS thread
-- **Message Passing**: MPSC channels between actors
-- **Ask/Response**: Blocking request-response with reply channels
-
-## Roadmap
-
-### ✅ Phase 4 Complete
-
-- [x] Data message definitions (`data message`)
-- [x] Message construction and field access
-- [x] Actor spawning (`spawn`)
-- [x] Message passing (`send`, `ask`)
-- [x] Nested message support
-- [x] String interpolation with field access
-
-### 📋 Phase 5 Planned
-
-- [ ] Handler return values for `ask`
-- [ ] Type-safe message routing
-- [ ] Direct handler calls (`actor.handlerName(msg)`)
-- [ ] Error handling for dead actors
-- [ ] Async `ask` (non-blocking)
-
-### 🚀 Future
-
-- [ ] CRDT state support
-- [ ] Pattern matching
-- [ ] Collections (List, Map, Set)
-- [ ] Network distribution (remote actors)
-- [ ] Standard library expansion
-
-## Performance Tips
-
-1. **Use release builds**: `cargo build --release`
-2. **Minimize I/O**: Reduce `println()` in tight loops
-3. **Batch work**: Give each actor substantial computation
-4. **Leverage parallelism**: Spawn multiple workers
+General remote actors, migration, automatic controller failover, CRDTs, GPUs, automatic differentiation and JIT/AOT are future work. Application code defines learning, memory and the meaning of an observation. This sample exercises the execution infrastructure.
 
 ## License
 

@@ -1,4 +1,5 @@
 mod ast;
+mod builtins;
 mod codegen;
 mod error;
 mod ir;
@@ -27,10 +28,16 @@ fn main() {
     let lexer = Token::lexer(&code);
 
     // Collect tokens with their positions (spans)
-    let tokens_with_spans: Vec<(Token, std::ops::Range<usize>)> = lexer
-        .spanned()
-        .filter_map(|(tok, span)| tok.ok().map(|t| (t, span)))
-        .collect();
+    let mut tokens_with_spans = Vec::new();
+    for (token, span) in lexer.spanned() {
+        match token {
+            Ok(token) => tokens_with_spans.push((token, span)),
+            Err(()) => {
+                eprintln!("Invalid token at byte {}", span.start);
+                std::process::exit(1);
+            }
+        }
+    }
 
     let eoi = code.len()..code.len();
 
@@ -62,45 +69,103 @@ fn main() {
                     use ast::{ActorMember, Definition};
                     use codegen::Codegen;
                     use ir::{IrActor, IrProgram};
-                    let mut ir_program = IrProgram { actors: Vec::new() };
-
+                    let mut ir_program = IrProgram {
+                        actors: Vec::new(),
+                        messages: Default::default(),
+                    };
+                    let mut functions = Vec::new();
                     for def in &program.definitions {
-                        if let Definition::Actor(actor_def) = def {
-                            // Collect fields
-                            let mut fields = Vec::new();
-                            for member in &actor_def.members {
-                                if let ActorMember::Field(field) = member {
-                                    fields.push(field.clone());
+                        match def {
+                            Definition::Actor(actor) => {
+                                let mut fields: Vec<_> =
+                                    actor.params.iter().map(|p| p.name.clone()).collect();
+                                let mut field_types = actor
+                                    .params
+                                    .iter()
+                                    .map(|p| (p.name.clone(), p.ty.name()))
+                                    .collect::<std::collections::BTreeMap<_, _>>();
+                                let mut initializers = Vec::new();
+                                for member in &actor.members {
+                                    if let ActorMember::Field(field) = member {
+                                        fields.push(field.name.clone());
+                                        field_types.insert(field.name.clone(), field.ty.name());
+                                        initializers.push(field);
+                                    }
                                 }
-                            }
-
-                            let mut handlers = Vec::new();
-                            for member in &actor_def.members {
-                                if let ActorMember::Method(func) = member {
-                                    let codegen = Codegen::new(actor_def.name.clone(), &symbols);
-                                    let handler = codegen.generate(func, &fields);
-                                    handlers.push(handler);
+                                let codegen =
+                                    || Codegen::new(actor.name.clone(), &fields, &symbols);
+                                let mut handlers =
+                                    vec![codegen().initializer(&actor.params, &initializers)];
+                                for member in &actor.members {
+                                    if let ActorMember::Method(func) = member {
+                                        handlers.push(codegen().generate(func));
+                                    }
                                 }
+                                ir_program.actors.push(IrActor {
+                                    name: actor.name.clone(),
+                                    fields,
+                                    field_types,
+                                    handlers,
+                                });
                             }
-                            let field_names: Vec<String> =
-                                fields.iter().map(|f| f.name.clone()).collect();
-                            ir_program.actors.push(IrActor {
-                                name: actor_def.name.clone(),
-                                fields: field_names,
-                                handlers,
-                            });
+                            Definition::Function(func) => functions.push(
+                                Codegen::new("$functions".to_owned(), &[], &symbols).generate(func),
+                            ),
+                            Definition::DataMessage(msg) => {
+                                ir_program.messages.insert(
+                                    msg.name.clone(),
+                                    msg.fields
+                                        .iter()
+                                        .map(|f| (f.name.clone(), f.field_type.name()))
+                                        .collect(),
+                                );
+                            }
+                            _ => {}
                         }
                     }
-
+                    let has_actor_entry = ir_program.actors.iter().any(|a| a.name == "main");
+                    let has_function_entry = program.definitions.iter().any(|d| matches!(d,
+                        Definition::Function(f) if f.name == "main" && f.is_io && f.params.is_empty()));
+                    if !has_actor_entry && has_function_entry {
+                        use ir::{BasicBlock, Instruction, IrHandler, Terminator};
+                        ir_program.actors.push(IrActor {
+                            name: "main".into(),
+                            fields: vec![],
+                            field_types: Default::default(),
+                            handlers: vec![IrHandler {
+                                name: "run".into(),
+                                params: vec![],
+                                local_count: 1,
+                                blocks: vec![BasicBlock {
+                                    id: 0,
+                                    instrs: vec![Instruction::CallIo {
+                                        result: 0,
+                                        func: "main".into(),
+                                        args: vec![],
+                                    }],
+                                    terminator: Terminator::Return(None),
+                                }],
+                            }],
+                        });
+                    }
+                    if !functions.is_empty() {
+                        ir_program.actors.push(IrActor {
+                            name: "$functions".into(),
+                            fields: Vec::new(),
+                            field_types: Default::default(),
+                            handlers: functions,
+                        });
+                    }
                     let json = serde_json::to_string_pretty(&ir_program).unwrap();
                     // println!("IR Output:\n{}", json);
 
                     // Write to .syi file (support both .sy and .syo extensions)
-                    let output_path = if args.input.ends_with(".sy") {
-                        args.input.replace(".sy", ".syi")
-                    } else {
-                        args.input.replace(".syo", ".syi")
-                    };
+                    let input_path = std::path::Path::new(&args.input);
+                    let output_path = input_path.with_extension("syi");
+                    if input_path == output_path {
+                        eprintln!("Input and output paths coincide; use a .sy source file");
+                        std::process::exit(1);
+                    }
                     fs::write(output_path, json).expect("Failed to write IR file");
                 }
                 Err(errors) => {

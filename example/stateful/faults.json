@@ -1,0 +1,16 @@
+[
+  {
+    "at": 50,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Faults",
+        "fields": {
+          "attempts": {
+            "ConstInt": 4
+          }
+        }
+      }
+    }
+  }
+]

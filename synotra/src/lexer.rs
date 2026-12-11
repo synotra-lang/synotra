@@ -2,7 +2,7 @@ use logos::Logos;
 use std::fmt;
 
 #[derive(Logos, Debug, PartialEq, Eq, Hash, Clone)]
-#[logos(skip r"[ \t\n\f]+")] // Skip whitespace
+#[logos(skip r"[ \t\n\r\f]+")] // Skip whitespace
 #[logos(skip r"//[^\n]*")] // Skip single-line comments
 pub enum Token {
     // Keywords
@@ -97,6 +97,10 @@ pub enum Token {
     Star,
     #[token("/")]
     Slash,
+
+    // IEEE bits keep tokens comparable for parser diagnostics.
+    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?", |lex| lex.slice().parse::<f64>().ok().map(f64::to_bits))]
+    Float64(u64),
 
     // Literals
     #[regex(r"[0-9]+", |lex| lex.slice().parse::<i64>().ok())]

@@ -1,0 +1,72 @@
+// A controller owns numeric state. Workers see only the buffers passed to task().
+data message Observation(val version: Int, val reading: Int)
+data message Heartbeat(val version: Int)
+data message Inspect(val label: String)
+data message Faults(val attempts: Int)
+data message Ping(val index: Int)
+
+actor ObserverPeer() {
+    io fun beat(msg: Heartbeat) {
+        println("peer ${msg.version}")
+    }
+}
+
+actor main() {
+    var version: Int = 0
+    var adopted: Int = 0
+    var total: Float64 = float64(0)
+
+    io fun run() {
+        println("started")
+    }
+
+    io fun observe(msg: Observation) {
+        version = msg.version
+        val peer = spawn(ObserverPeer)
+        peer.send(Heartbeat(version))
+        val readings = buffer64(2, 1, msg.reading, 2)
+        val weight = buffer64(2, 2, 1, 2, 3, 4)
+        val bias = buffer64(2, 1, 1, 1)
+        task("matvec", weight, readings, version, version, 1, 5000, "configured")
+        task("vadd", readings, bias, version, version, 1, 5000, "configured")
+        println("observed ${version}")
+    }
+
+    io fun complete(msg: TaskResult) {
+        if (msg.generation == ownerGeneration()) {
+            if (msg.error == "") {
+                if (msg.inputVersion == version) {
+                    total = total + getNumber(msg.value, 0, 0)
+                    adopted = adopted + 1
+                    println("adopted ${msg.inputVersion}")
+                } else {
+                    println("stale ${msg.inputVersion}")
+                }
+            } else {
+                println("task ${msg.error}")
+            }
+        }
+    }
+
+    io fun inspect(msg: Inspect) {
+        println("${msg.label} version=${version} adopted=${adopted} total=${total}")
+    }
+
+    io fun ping(msg: Ping) {
+        println("ping ${msg.index}")
+    }
+
+    io fun faults(msg: Faults) {
+        val unit = buffer32(1, 1, 1)
+        val id = task("vadd", unit, unit, version, version, 1, 5000, "local")
+        if (cancelTask(id)) {
+            println("cancel accepted")
+        }
+        task("vadd", unit, unit, version, version, 1, 0, "local")
+        for (i in 0..msg.attempts) {
+            if (trySend(selfRef(), Ping(i)) == false) {
+                println("mailbox full")
+            }
+        }
+    }
+}

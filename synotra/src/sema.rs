@@ -59,6 +59,12 @@ impl ErrorCollector {
 #[derive(Debug, Clone)]
 pub struct SymbolTable {
     scopes: Vec<HashMap<String, Symbol>>,
+    methods: HashMap<(String, String), Symbol>,
+    routes: HashMap<(String, String), Type>,
+    constructors: HashMap<String, Vec<Type>>,
+    current_actor: Option<String>,
+    return_type: Type,
+    fields: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +80,47 @@ impl SymbolTable {
     pub fn new() -> Self {
         SymbolTable {
             scopes: vec![HashMap::new()],
+            methods: HashMap::new(),
+            routes: HashMap::new(),
+            constructors: HashMap::new(),
+            current_actor: None,
+            return_type: Type::Unit,
+            fields: Default::default(),
         }
+    }
+
+    pub fn reply(&self, target: &Type, message: &Type) -> Result<Type, String> {
+        if let (Type::ActorRef(actor), Type::UserDefined(request)) = (target, message) {
+            if system_event(request) {
+                return Err(format!("{request} is a runtime event"));
+            }
+            if let Type::UserDefined(actor) = actor.as_ref() {
+                if let Some(ty) = self.routes.get(&(actor.clone(), request.clone())) {
+                    return Ok(ty.clone());
+                }
+            }
+        }
+        Err(format!(
+            "{} does not accept request {}",
+            target.name(),
+            message.name()
+        ))
+    }
+
+    pub fn self_type(&self) -> Result<Type, String> {
+        self.current_actor
+            .as_ref()
+            .map(|a| Type::ActorRef(Box::new(Type::UserDefined(a.clone()))))
+            .ok_or_else(|| "selfRef requires an owning actor".into())
+    }
+
+    pub fn io_function(&self, actor: &str, name: &str) -> bool {
+        matches!(
+            self.methods
+                .get(&(actor.to_owned(), name.to_owned()))
+                .or_else(|| self.lookup(name)),
+            Some(Symbol::Function(_, _, true))
+        )
     }
 
     pub fn enter_scope(&mut self) {
@@ -298,6 +344,9 @@ fn find_suggestion(name: &str, symbols: &SymbolTable) -> Option<String> {
 }
 
 fn check_type_compatibility(expected: &Type, actual: &Type) -> bool {
+    if expected == actual {
+        return true;
+    }
     match (expected, actual) {
         (Type::Unknown, _) => true,
         (_, Type::Unknown) => true,
@@ -324,37 +373,90 @@ fn check_type_compatibility(expected: &Type, actual: &Type) -> bool {
     }
 }
 
-// Validate that ActorRef types reference valid data messages
-fn validate_actorref_type(ty: &Type, symbols: &SymbolTable) -> Result<(), String> {
-    match ty {
-        Type::ActorRef(msg_type) => {
-            // Check if the message type is a UserDefined type (data message name)
-            match &**msg_type {
-                Type::UserDefined(name) => {
-                    // Verify it's registered as a DataMessage or Actor in symbol table
-                    match symbols.lookup(name) {
-                        Some(Symbol::DataMessage(_)) | Some(Symbol::Actor(_)) => Ok(()),
-                        _ => Err(format!(
-                            "ActorRef message type '{}' is not a valid data message or actor",
-                            name
-                        )),
-                    }
-                }
-                _ => Err(format!(
-                    "ActorRef message type must be a data message or actor name, found: {:?}",
-                    msg_type
-                )),
-            }
+fn error(text: impl Into<String>) -> CompileError {
+    CompileError::from_kind(ErrorKind::Other {
+        message: text.into(),
+    })
+}
+
+fn known(ty: &Type) -> Result<Type, CompileError> {
+    fn unresolved(ty: &Type) -> bool {
+        match ty {
+            Type::Unknown => true,
+            Type::Generic(_, args) => args.iter().any(unresolved),
+            Type::ActorRef(inner) => unresolved(inner),
+            _ => false,
         }
-        Type::Generic(_, args) => {
-            // Recursively validate generic type arguments
-            for arg in args {
-                validate_actorref_type(arg, symbols)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()), // Other types don't need ActorRef validation
     }
+    if unresolved(ty) {
+        Err(error(
+            "Cannot infer the element type; add an explicit type annotation",
+        ))
+    } else {
+        Ok(ty.clone())
+    }
+}
+
+fn arguments(expected: &[Type], actual: &[Type]) -> Result<(), CompileError> {
+    if expected.len() != actual.len() {
+        return Err(CompileError::from_kind(ErrorKind::ArgumentCountMismatch {
+            expected: expected.len(),
+            found: actual.len(),
+        }));
+    }
+    expected
+        .iter()
+        .zip(actual)
+        .try_for_each(|(e, a)| require(e, a))
+}
+
+fn require(expected: &Type, actual: &Type) -> Result<(), CompileError> {
+    if check_type_compatibility(expected, actual) {
+        Ok(())
+    } else {
+        Err(CompileError::from_kind(ErrorKind::TypeMismatch {
+            expected: expected.name(),
+            found: actual.name(),
+        }))
+    }
+}
+
+fn validate_type(ty: &Type, symbols: &SymbolTable) -> Result<(), CompileError> {
+    match ty {
+        Type::ActorRef(actor) if !matches!(actor.as_ref(), Type::UserDefined(name) if symbols.constructors.contains_key(name)) => {
+            Err(error(format!("Invalid actor type {}", ty.name())))
+        }
+        Type::UserDefined(name)
+            if !matches!(symbols.lookup(name), Some(Symbol::DataMessage(_))) =>
+        {
+            Err(error(format!("Unknown data type {name}")))
+        }
+        Type::Generic(name, args) => {
+            let count = match name.as_str() {
+                "Option" | "Future" | "Array" | "List" | "Set" => 1,
+                "Result" | "Map" | "Entry" => 2,
+                _ => return Err(error(format!("Unknown generic type {name}"))),
+            };
+            if args.len() != count {
+                return Err(error(format!("{name} expects {count} type arguments")));
+            }
+            args.iter().try_for_each(|ty| validate_type(ty, symbols))
+        }
+        Type::Unknown => Err(error("Missing or invalid type arguments")),
+        _ => Ok(()),
+    }
+}
+
+fn system_event(name: &str) -> bool {
+    matches!(name, "TaskResult" | "ActorStopped")
+}
+
+fn always_returns(block: &Block) -> bool {
+    block.stmts.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If(_, then, Some(other)) => always_returns(then) && always_returns(other),
+        _ => false,
+    })
 }
 
 pub fn analyze(program: &Program) -> Result<(SymbolTable, Vec<CompileError>), Vec<CompileError>> {
@@ -362,57 +464,149 @@ pub fn analyze(program: &Program) -> Result<(SymbolTable, Vec<CompileError>), Ve
     let mut error_collector = ErrorCollector::new();
     let mut tracker = UsageTracker::new();
 
-    // 1. Register top-level definitions
-    // First pass: Register all data messages
+    use Type::*;
+    symbols.insert(
+        "TaskResult".into(),
+        Symbol::DataMessage(vec![
+            ("id".into(), Int),
+            ("generation".into(), Int),
+            ("inputVersion".into(), Int),
+            ("stateVersion".into(), Int),
+            ("modelVersion".into(), Int),
+            ("value".into(), Buffer),
+            ("error".into(), String),
+        ]),
+    );
+    symbols.insert(
+        "ActorStopped".into(),
+        Symbol::DataMessage(vec![("actor".into(), String), ("reason".into(), String)]),
+    );
     for def in &program.definitions {
-        if let Definition::DataMessage(data_def) = def {
-            let fields: Vec<(String, Type)> = data_def
-                .fields
-                .iter()
-                .map(|f| (f.name.clone(), f.field_type.clone()))
-                .collect();
-            symbols.insert(data_def.name.clone(), Symbol::DataMessage(fields));
+        let (name, symbol) = match def {
+            Definition::DataMessage(msg) => (
+                &msg.name,
+                Symbol::DataMessage(
+                    msg.fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.field_type.clone()))
+                        .collect(),
+                ),
+            ),
+            Definition::Actor(actor) => {
+                symbols.constructors.insert(
+                    actor.name.clone(),
+                    actor.params.iter().map(|p| p.ty.clone()).collect(),
+                );
+                (&actor.name, Symbol::Actor(actor.name.clone()))
+            }
+            Definition::Function(func) => {
+                tracker.define_function(
+                    func.name.clone(),
+                    crate::error::Span::new(0, 0),
+                    func.is_io,
+                );
+                (
+                    &func.name,
+                    Symbol::Function(
+                        func.params.iter().map(|p| p.ty.clone()).collect(),
+                        func.return_type.clone(),
+                        func.is_io,
+                    ),
+                )
+            }
+            _ => continue,
+        };
+        if symbols.lookup(name).is_some()
+            || crate::builtins::reserved(name)
+            || matches!(
+                name.as_str(),
+                "Buffer" | "Int" | "Float32" | "Float64" | "String" | "Bool"
+            )
+        {
+            error_collector.push(error(format!("Duplicate or reserved definition {name}")));
         }
+        symbols.insert(name.clone(), symbol);
     }
-
-    // Second pass: Register actors and their types
-    for def in &program.definitions {
-        if let Definition::Actor(actor_def) = def {
-            symbols.insert(
-                actor_def.name.clone(),
-                Symbol::Actor(actor_def.name.clone()),
-            );
-        }
-    }
-
-    // 1. Register top-level definitions (excluding Data and Actor which are handled above)
     for def in &program.definitions {
         match def {
-            Definition::Actor(_) => { /* Handled in second pass */ }
-            Definition::Message(msg) => {
-                symbols.insert(msg.name.clone(), Symbol::Message(msg.name.clone()));
+            Definition::DataMessage(msg) => {
+                let mut names = std::collections::HashSet::new();
+                for field in &msg.fields {
+                    if !names.insert(&field.name) {
+                        error_collector.push(error(format!("Duplicate field {}", field.name)));
+                    }
+                    if field.field_type.contains_future() {
+                        error_collector.push(error("Futures are local to the requesting actor"));
+                    }
+                    if let Err(e) = validate_type(&field.field_type, &symbols) {
+                        error_collector.push(e);
+                    }
+                }
             }
-            Definition::DataMessage(_) => { /* Handled in first pass */ }
-            Definition::Function(func) => {
-                let param_types = func.params.iter().map(|p| p.ty.clone()).collect();
-                symbols.insert(
-                    func.name.clone(),
-                    Symbol::Function(param_types, func.return_type.clone(), func.is_io),
-                );
-
-                // Track function definition
-                // TODO: Add spans to FunctionDef in the future
-                let dummy_span = crate::error::Span::new(0, 0);
-                tracker.define_function(func.name.clone(), dummy_span, func.is_io);
-            }
-            Definition::Import(_import) => {
-                // TODO: Register imported types in symbol table
-                // For now, just validate the syntax by accepting it
+            Definition::Actor(actor) => {
+                let mut names = std::collections::HashSet::new();
+                for p in &actor.params {
+                    if !names.insert(&p.name) {
+                        error_collector
+                            .push(error(format!("Duplicate constructor parameter {}", p.name)));
+                    }
+                    if p.ty.contains_future() {
+                        error_collector.push(error("A future cannot cross an actor boundary"));
+                    }
+                    if let Err(e) = validate_type(&p.ty, &symbols) {
+                        error_collector.push(e);
+                    }
+                }
+                for member in &actor.members {
+                    let name = match member {
+                        ActorMember::Field(f) => &f.name,
+                        ActorMember::Method(f) => {
+                            symbols.methods.insert(
+                                (actor.name.clone(), f.name.clone()),
+                                Symbol::Function(
+                                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                                    f.return_type.clone(),
+                                    f.is_io,
+                                ),
+                            );
+                            if let [Param {
+                                ty: UserDefined(request),
+                                ..
+                            }] = f.params.as_slice()
+                            {
+                                if matches!(symbols.lookup(request), Some(Symbol::DataMessage(_))) {
+                                    let response = f.return_type.clone().unwrap_or(Unit);
+                                    if response.contains_future() {
+                                        error_collector
+                                            .push(error("A handler cannot reply with a future"));
+                                    }
+                                    if symbols
+                                        .routes
+                                        .insert((actor.name.clone(), request.clone()), response)
+                                        .is_some()
+                                    {
+                                        error_collector.push(error(format!(
+                                            "Ambiguous handlers for {} on {}",
+                                            request, actor.name
+                                        )));
+                                    }
+                                }
+                            }
+                            if crate::builtins::reserved(&f.name) {
+                                error_collector
+                                    .push(error(format!("Reserved function name {}", f.name)));
+                            }
+                            &f.name
+                        }
+                    };
+                    if !names.insert(name) {
+                        error_collector.push(error(format!("Duplicate actor member {name}")));
+                    }
+                }
             }
             _ => {}
         }
     }
-
     // 2. Analyze function bodies and actor definitions
     for def in &program.definitions {
         match def {
@@ -424,18 +618,17 @@ pub fn analyze(program: &Program) -> Result<(SymbolTable, Vec<CompileError>), Ve
                 }
             }
             Definition::Actor(actor) => {
-                // Validate fields
-                for member in &actor.members {
-                    if let ActorMember::Field(field) = member {
-                        if let Err(e) = validate_actorref_type(&field.ty, &symbols) {
-                            error_collector
-                                .push(CompileError::from_kind(ErrorKind::Other { message: e }));
-                        }
-                    }
-                }
-
-                // Enter actor scope
                 symbols.enter_scope();
+                symbols.current_actor = Some(actor.name.clone());
+                symbols.fields = actor
+                    .params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .chain(actor.members.iter().filter_map(|m| match m {
+                        ActorMember::Field(f) => Some(f.name.clone()),
+                        _ => None,
+                    }))
+                    .collect();
 
                 // Register actor parameters
                 for param in &actor.params {
@@ -445,52 +638,42 @@ pub fn analyze(program: &Program) -> Result<(SymbolTable, Vec<CompileError>), Ve
                     );
                 }
 
-                // Register actor members (fields and methods)
+                // Methods may call other declared methods. A field initializer can
+                // read constructor parameters and fields initialized before it.
                 for member in &actor.members {
-                    match member {
-                        ActorMember::Field(field) => {
-                            symbols.insert(
-                                field.name.clone(),
-                                Symbol::Variable(field.ty.clone(), field.is_mutable, true), // fields are initialized
-                            );
-                        }
-                        ActorMember::Method(method) => {
-                            let param_types = method.params.iter().map(|p| p.ty.clone()).collect();
-                            symbols.insert(
-                                method.name.clone(),
-                                Symbol::Function(
-                                    param_types,
-                                    method.return_type.clone(),
-                                    method.is_io,
-                                ),
-                            );
-                        }
+                    if let ActorMember::Method(f) = member {
+                        let method = symbols.methods[&(actor.name.clone(), f.name.clone())].clone();
+                        symbols.insert(f.name.clone(), method);
                     }
                 }
-
-                // Analyze field initializations and methods
                 for member in &actor.members {
-                    match member {
-                        ActorMember::Field(field) => {
-                            // Analyze the initialization expression
-                            if let Err(e) =
-                                analyze_expr(&field.init, &mut symbols, false, &mut tracker)
-                            {
-                                error_collector.push(e);
-                            }
+                    if let ActorMember::Field(field) = member {
+                        let result = validate_type(&field.ty, &symbols).and_then(|_| {
+                            let actual =
+                                analyze_expr(&field.init, &mut symbols, false, &mut tracker)?;
+                            require(&field.ty, &actual)
+                        });
+                        if let Err(e) = result {
+                            error_collector.push(e);
                         }
-                        ActorMember::Method(method) => {
-                            if let Err(errors) =
-                                analyze_function(method, &mut symbols, &mut tracker)
-                            {
-                                for err in errors {
-                                    error_collector.push(err);
-                                }
+                        symbols.insert(
+                            field.name.clone(),
+                            Symbol::Variable(field.ty.clone(), field.is_mutable, true),
+                        );
+                    }
+                }
+                for member in &actor.members {
+                    if let ActorMember::Method(f) = member {
+                        if let Err(errors) = analyze_function(f, &mut symbols, &mut tracker) {
+                            for err in errors {
+                                error_collector.push(err);
                             }
                         }
                     }
                 }
 
+                symbols.current_actor = None;
+                symbols.fields.clear();
                 // Exit actor scope
                 symbols.exit_scope();
             }
@@ -520,45 +703,50 @@ fn analyze_function(
 ) -> Result<(), Vec<CompileError>> {
     let mut error_collector = ErrorCollector::new();
 
-    // Check: IO functions cannot have return types
-    if func.is_io && func.return_type.is_some() {
-        error_collector.push(CompileError::from_kind(ErrorKind::Other {
-            message: format!("IO function '{}' cannot have a return type. IO functions should only perform side effects.", func.name),
-        }));
-    }
-
-    // Check: Pure functions must have a return type
-    if !func.is_io && func.return_type.is_none() {
+    symbols.return_type = func.return_type.clone().unwrap_or(Type::Unit);
+    if symbols.return_type != Type::Unit && !always_returns(&func.body) {
         error_collector.push(CompileError::from_kind(ErrorKind::MissingReturn));
     }
-
-    // Check: Pure functions cannot explicitly return Unit
+    if let Err(e) = validate_type(&symbols.return_type, symbols) {
+        error_collector.push(e);
+    }
+    // Pure actor helpers have no access to actor state. Their parameters and local
+    // variables are ordinary by-value bindings.
+    let mut hidden = Vec::new();
     if !func.is_io {
-        if let Some(Type::Unit) = func.return_type {
-            error_collector.push(CompileError::from_kind(ErrorKind::Other {
-                message: format!("Pure function '{}' cannot explicitly return Unit. If it returns nothing, omit the return type.", func.name),
-            }));
+        for name in &symbols.fields {
+            if let Some(binding) = symbols.scopes.last_mut().unwrap().remove(name) {
+                hidden.push((name.clone(), binding));
+            }
         }
     }
-
     symbols.enter_scope();
-
     for param in &func.params {
+        if let Err(e) = validate_type(&param.ty, symbols) {
+            error_collector.push(e);
+        }
+        if symbols.lookup_in_current_scope(&param.name).is_some() {
+            error_collector.push(error(format!("Duplicate parameter {}", param.name)));
+        }
         symbols.insert(
             param.name.clone(),
-            Symbol::Variable(param.ty.clone(), false, true), // params are always initialized
+            Symbol::Variable(param.ty.clone(), false, true),
         );
     }
 
-    // Collect errors from all statements
-    let mut error_collector = ErrorCollector::new();
+    // A failed nested statement may have opened additional lexical scopes.
+    let depth = symbols.scopes.len();
     for stmt in &func.body.stmts {
         if let Err(e) = analyze_stmt(stmt, symbols, func.is_io, tracker) {
             error_collector.push(e);
+            symbols.scopes.truncate(depth);
         }
     }
 
     symbols.exit_scope();
+    for (name, value) in hidden {
+        symbols.insert(name, value);
+    }
 
     // Return all collected errors
     error_collector.to_result()
@@ -572,6 +760,9 @@ pub fn analyze_stmt(
 ) -> Result<(), CompileError> {
     match &stmt.kind {
         StmtKind::Let(name, ty_opt, expr) => {
+            if let Some(ty) = ty_opt {
+                validate_type(ty, symbols)?;
+            }
             // Check for duplicate definition in current scope
             if symbols.lookup_in_current_scope(name).is_some() {
                 return Err(CompileError::from_kind(ErrorKind::DuplicateDefinition {
@@ -590,12 +781,25 @@ pub fn analyze_stmt(
                     .with_span(expr.span));
                 }
             }
-            symbols.insert(name.clone(), Symbol::Variable(expr_ty, false, true));
+            symbols.insert(
+                name.clone(),
+                Symbol::Variable(
+                    match ty_opt {
+                        Some(ty) => ty.clone(),
+                        None => known(&expr_ty).map_err(|e| e.with_span(expr.span))?,
+                    },
+                    false,
+                    true,
+                ),
+            );
             // Track variable definition
             tracker.define_variable(name.clone(), stmt.span);
             // let is always initialized
         }
         StmtKind::Var(name, ty_opt, init_opt) => {
+            if let Some(ty) = ty_opt {
+                validate_type(ty, symbols)?;
+            }
             // Check for duplicate definition in current scope
             if symbols.lookup_in_current_scope(name).is_some() {
                 return Err(CompileError::from_kind(ErrorKind::DuplicateDefinition {
@@ -618,7 +822,8 @@ pub fn analyze_stmt(
                     ty.clone()
                 }
                 // Case 2: Only initializer (type inference)
-                (None, Some(init)) => analyze_expr(init, symbols, is_io_context, tracker)?,
+                (None, Some(init)) => known(&analyze_expr(init, symbols, is_io_context, tracker)?)
+                    .map_err(|e| e.with_span(init.span))?,
                 // Case 3: Only type annotation (no initializer) - this is valid
                 (Some(ty), None) => ty.clone(),
                 // Case 4: Neither type nor initializer - ERROR
@@ -669,54 +874,56 @@ pub fn analyze_stmt(
                 .with_span(stmt.span));
             };
 
-            // Analyze expression after releasing the borrow
-            analyze_expr(expr, symbols, is_io_context, tracker)?;
+            let actual = analyze_expr(expr, symbols, is_io_context, tracker)?;
+            require(&var_ty, &actual).map_err(|e| e.with_span(expr.span))?;
             // After assignment, variable is initialized
             symbols.update(name, Symbol::Variable(var_ty, is_mutable, true));
         }
         StmtKind::AssignIndex(name, index, value) => {
-            // Check variable exists and is mutable collection
-            if let Some(sym) = symbols.lookup(name) {
-                match sym {
-                    Symbol::Variable(ty, is_mutable, is_initialized) => {
-                        if !is_mutable {
-                            return Err(CompileError::from_kind(ErrorKind::Other {
-                                message: format!(
-                                    "Cannot assign to immutable collection '{}'",
-                                    name
-                                ),
-                            })
-                            .with_span(stmt.span));
-                        }
-                        // TODO: Check if ty is a Map or List that supports assignment
-                        // For now, assume it is if it's a variable
-                    }
-                    _ => {
-                        return Err(CompileError::from_kind(ErrorKind::Other {
-                            message: format!("'{}' is not a variable", name),
-                        })
-                        .with_span(stmt.span));
-                    }
+            let ty = match symbols.lookup(name) {
+                Some(Symbol::Variable(ty, true, true)) => ty.clone(),
+                _ => {
+                    return Err(error(format!(
+                        "Index assignment requires an initialized mutable collection: {name}"
+                    )))
                 }
-            } else {
-                return Err(CompileError::from_kind(ErrorKind::UndefinedVariable {
-                    name: name.clone(),
-                })
-                .with_span(stmt.span));
-            }
-            analyze_expr(index, symbols, is_io_context, tracker)?;
-            analyze_expr(value, symbols, is_io_context, tracker)?;
+            };
+            let (key, element) = match ty {
+                Type::Generic(kind, types) if kind == "List" && types.len() == 1 => {
+                    (Type::Int, types[0].clone())
+                }
+                Type::Generic(kind, types) if kind == "Map" && types.len() == 2 => {
+                    (types[0].clone(), types[1].clone())
+                }
+                _ => {
+                    return Err(error(format!(
+                        "{} does not support index assignment",
+                        ty.name()
+                    )))
+                }
+            };
+            require(&key, &analyze_expr(index, symbols, is_io_context, tracker)?)?;
+            require(
+                &element,
+                &analyze_expr(value, symbols, is_io_context, tracker)?,
+            )?;
         }
         StmtKind::Expr(expr) => {
             analyze_expr(expr, symbols, is_io_context, tracker)?;
         }
         StmtKind::Return(expr) => {
-            if let Some(e) = expr {
-                analyze_expr(e, symbols, is_io_context, tracker)?;
-            }
+            let actual = if let Some(e) = expr {
+                analyze_expr(e, symbols, is_io_context, tracker)?
+            } else {
+                Type::Unit
+            };
+            require(&symbols.return_type, &actual).map_err(|e| e.with_span(stmt.span))?;
         }
         StmtKind::If(cond, then_block, else_block) => {
-            analyze_expr(cond, symbols, is_io_context, tracker)?;
+            require(
+                &Type::Bool,
+                &analyze_expr(cond, symbols, is_io_context, tracker)?,
+            )?;
             // TODO: Check cond is boolean
 
             // Snapshot initialization state before branching
@@ -782,18 +989,30 @@ pub fn analyze_stmt(
             symbols.restore_initialization_snapshot(&merged_state);
         }
         StmtKind::While(cond, body) => {
-            analyze_expr(cond, symbols, is_io_context, tracker)?;
+            require(
+                &Type::Bool,
+                &analyze_expr(cond, symbols, is_io_context, tracker)?,
+            )?;
 
+            let before_loop = symbols.get_initialization_snapshot();
             symbols.enter_scope();
             for s in &body.stmts {
                 analyze_stmt(s, symbols, is_io_context, tracker)?;
             }
             symbols.exit_scope();
+            symbols.restore_initialization_snapshot(&before_loop);
         }
         StmtKind::For(iter, start, end, body) => {
-            analyze_expr(start, symbols, is_io_context, tracker)?;
-            analyze_expr(end, symbols, is_io_context, tracker)?;
+            require(
+                &Type::Int,
+                &analyze_expr(start, symbols, is_io_context, tracker)?,
+            )?;
+            require(
+                &Type::Int,
+                &analyze_expr(end, symbols, is_io_context, tracker)?,
+            )?;
 
+            let before_loop = symbols.get_initialization_snapshot();
             symbols.enter_scope();
             symbols.insert(iter.clone(), Symbol::Variable(Type::Int, false, true)); // Iterator is immutable int, initialized
 
@@ -801,11 +1020,12 @@ pub fn analyze_stmt(
                 analyze_stmt(s, symbols, is_io_context, tracker)?;
             }
             symbols.exit_scope();
+            symbols.restore_initialization_snapshot(&before_loop);
         }
         StmtKind::ForEach(iter, collection, body) => {
             let collection_ty = analyze_expr(collection, symbols, is_io_context, tracker)?;
             let item_ty = match collection_ty {
-                Type::Generic(name, args) if name == "List" || name == "Set" => {
+                Type::Generic(name, args) if name == "List" || name == "Set" || name == "Array" => {
                     if !args.is_empty() {
                         args[0].clone()
                     } else {
@@ -831,12 +1051,14 @@ pub fn analyze_stmt(
                 }
             };
 
+            let before_loop = symbols.get_initialization_snapshot();
             symbols.enter_scope();
             symbols.insert(iter.clone(), Symbol::Variable(item_ty, false, true)); // initialized
             for s in &body.stmts {
                 analyze_stmt(s, symbols, is_io_context, tracker)?;
             }
             symbols.exit_scope();
+            symbols.restore_initialization_snapshot(&before_loop);
         }
     }
     Ok(())
@@ -851,6 +1073,7 @@ fn analyze_expr(
     match &expr.kind {
         ExprKind::Literal(lit) => match lit {
             Literal::Int(_) => Ok(Type::Int),
+            Literal::Float64(_) => Ok(Type::Float64),
             Literal::String(_) => Ok(Type::String),
             Literal::Bool(_) => Ok(Type::Bool),
         },
@@ -874,7 +1097,6 @@ fn analyze_expr(
                     .with_span(expr.span)),
                 }
             } else {
-                println!("DEBUG: UndefinedVariable: {}", name);
                 let mut err =
                     CompileError::from_kind(ErrorKind::UndefinedVariable { name: name.clone() })
                         .with_span(expr.span);
@@ -889,398 +1111,236 @@ fn analyze_expr(
             let rhs_ty = analyze_expr(rhs, symbols, is_io_context, tracker)?;
 
             match op {
-                BinaryOp::Add => {
-                    if check_type_compatibility(&Type::Int, &lhs_ty)
-                        && check_type_compatibility(&Type::Int, &rhs_ty)
-                    {
-                        Ok(Type::Int)
-                    } else if check_type_compatibility(&Type::String, &lhs_ty)
-                        || check_type_compatibility(&Type::String, &rhs_ty)
-                    {
-                        // If either operand is a String, the result is a String (concatenation)
-                        Ok(Type::String)
-                    } else {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: "Int or String".to_string(),
-                            found: format!("{:?} + {:?}", lhs_ty, rhs_ty),
-                        })
-                        .with_span(expr.span));
-                    }
-                }
-                BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                    if !check_type_compatibility(&Type::Int, &lhs_ty) {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: "Int".to_string(),
-                            found: format!("{:?}", lhs_ty),
-                        })
-                        .with_span(lhs.span));
-                    }
-                    if !check_type_compatibility(&Type::Int, &rhs_ty) {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: "Int".to_string(),
-                            found: format!("{:?}", rhs_ty),
-                        })
-                        .with_span(rhs.span));
-                    }
-                    Ok(Type::Int)
+                BinaryOp::Add if lhs_ty == Type::String || rhs_ty == Type::String => {
+                    Ok(Type::String)
                 }
                 BinaryOp::Eq | BinaryOp::Ne => {
-                    if !check_type_compatibility(&lhs_ty, &rhs_ty) {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: format!("{:?}", lhs_ty),
-                            found: format!("{:?}", rhs_ty),
-                        })
-                        .with_span(expr.span));
-                    }
+                    require(&lhs_ty, &rhs_ty)?;
                     Ok(Type::Bool)
                 }
-                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                    if !check_type_compatibility(&Type::Int, &lhs_ty) {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: "Int".to_string(),
-                            found: format!("{:?}", lhs_ty),
-                        })
-                        .with_span(lhs.span));
-                    }
-                    if !check_type_compatibility(&Type::Int, &rhs_ty) {
-                        return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                            expected: "Int".to_string(),
-                            found: format!("{:?}", rhs_ty),
-                        })
-                        .with_span(rhs.span));
-                    }
-                    Ok(Type::Bool)
-                }
+                _ if lhs_ty == rhs_ty && lhs_ty.numeric() => match op {
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Ok(Type::Bool),
+                    _ => Ok(lhs_ty),
+                },
+                _ => Err(error(format!(
+                    "Invalid {op:?} operands {} and {}",
+                    lhs_ty.name(),
+                    rhs_ty.name()
+                ))
+                .with_span(expr.span)),
             }
         }
         ExprKind::Index(target, index) => {
-            let target_ty = analyze_expr(target, symbols, is_io_context, tracker)?;
-            analyze_expr(index, symbols, is_io_context, tracker)?;
-
-            // TODO: Check if target_ty is a collection and return element type
-            // For now, if it's a Generic, assume it returns the first type arg (e.g. List<T> -> T)
-            // Or second if Map<K, V> -> V
-            match target_ty {
-                Type::Generic(name, args) => {
-                    if name == "List" && args.len() == 1 {
-                        Ok(args[0].clone())
-                    } else if (name == "Map" || name == "MutableMap") && args.len() == 2 {
-                        Ok(args[1].clone())
-                    } else {
-                        Ok(Type::Int) // Fallback
-                    }
+            let target = analyze_expr(target, symbols, is_io_context, tracker)?;
+            let index = analyze_expr(index, symbols, is_io_context, tracker)?;
+            match target {
+                Type::Generic(kind, types)
+                    if matches!(kind.as_str(), "Array" | "List") && types.len() == 1 =>
+                {
+                    require(&Type::Int, &index)?;
+                    known(&types[0])
                 }
-                _ => Ok(Type::Int), // Fallback
+                Type::Generic(kind, types) if kind == "Map" && types.len() == 2 => {
+                    require(&types[0], &index)?;
+                    known(&types[1])
+                }
+                _ => {
+                    Err(error(format!("{} cannot be indexed", target.name())).with_span(expr.span))
+                }
             }
         }
         ExprKind::Call(target, method, args) => {
-            // Track function call
             tracker.call_function(method);
-
-            for arg in args {
-                analyze_expr(arg, symbols, is_io_context, tracker)?;
-            }
-
-            // Check if it's a method call on a variable
-            if let ExprKind::Variable(var_name) = &target.kind {
-                if let Some(Symbol::Variable(ty, _, _)) = symbols.lookup(var_name) {
-                    // eprintln!(
-                    //     "DEBUG: Method call '{}' on variable '{}' with type {:?}",
-                    //     method, var_name, ty
-                    // );
-                }
-            }
-
+            let types: Vec<_> = args
+                .iter()
+                .map(|a| analyze_expr(a, symbols, is_io_context, tracker))
+                .collect::<Result<_, _>>()?;
             if let ExprKind::Variable(name) = &target.kind {
-                if method == "new" {
-                    if name == "List" {
-                        return Ok(Type::Generic("List".to_string(), vec![Type::Unknown]));
-                    } else if name == "MutableMap" {
-                        return Ok(Type::Generic(
-                            "Map".to_string(),
-                            vec![Type::Unknown, Type::Unknown],
-                        ));
-                    } else if name == "MutableSet" {
-                        return Ok(Type::Generic("Set".to_string(), vec![Type::Unknown]));
+                if method == "new" && types.is_empty() {
+                    match name.as_str() {
+                        "List" => return Ok(Type::generic("List", vec![Type::Unknown])),
+                        "MutableMap" => {
+                            return Ok(Type::generic("Map", vec![Type::Unknown, Type::Unknown]))
+                        }
+                        "MutableSet" => return Ok(Type::generic("Set", vec![Type::Unknown])),
+                        _ => {}
                     }
+                }
+                if name == "$scope" {
+                    if crate::builtins::reserved(method) {
+                        if crate::builtins::is_io(method) && !is_io_context {
+                            return Err(
+                                error(format!("{method} requires io fun")).with_span(expr.span)
+                            );
+                        }
+                        if method == "task" || method == "watch" {
+                            let event = if method == "task" {
+                                "TaskResult"
+                            } else {
+                                "ActorStopped"
+                            };
+                            let owner = symbols.current_actor.as_ref().ok_or_else(|| {
+                                error(format!("{method} requires an owning actor"))
+                            })?;
+                            if !symbols.routes.contains_key(&(owner.clone(), event.into())) {
+                                return Err(error(format!(
+                                    "Actor {owner} needs a handler for {event}"
+                                )));
+                            }
+                        }
+                        return crate::builtins::check(method, &types, symbols)
+                            .map_err(|e| error(e).with_span(expr.span));
+                    }
+                    if let Some(Symbol::Function(params, output, io)) = symbols.lookup(method) {
+                        if *io && !is_io_context {
+                            return Err(
+                                error(format!("{method} requires io fun")).with_span(expr.span)
+                            );
+                        }
+                        arguments(params, &types).map_err(|e| e.with_span(expr.span))?;
+                        return Ok(output.clone().unwrap_or(Type::Unit));
+                    }
+                    let mut e = CompileError::from_kind(ErrorKind::UnknownFunction {
+                        name: method.clone(),
+                    })
+                    .with_span(expr.span);
+                    if let Some(hint) = find_suggestion(method, symbols) {
+                        e = e.with_suggestion(format!("Did you mean '{hint}'?"));
+                    }
+                    return Err(e);
                 }
             }
-
-            // Special case: parser generates Call(Variable("self"), method_name, args) for global functions
-            // like println(...). In this case, we don't actually have a 'self' variable.
-            let is_global_function = if let ExprKind::Variable(name) = &target.kind {
-                name == "self"
-            } else {
-                false
-            };
-
-            // Analyze target type (skip if it's a global function call)
-            let target_ty = if is_global_function {
-                // For global functions, check if the function exists in symbol table
-                // (println, print, and other built-ins will be checked during codegen)
-                if !["println", "print"].contains(&method.as_str()) {
-                    // Check if this global function is defined
-                    if symbols.lookup(method).is_none() {
-                        let mut err = CompileError::from_kind(ErrorKind::UnknownFunction {
-                            name: method.clone(),
-                        })
-                        .with_span(expr.span);
-                        if let Some(suggestion) = find_suggestion(method, symbols) {
-                            err = err.with_suggestion(format!("Did you mean '{}'?", suggestion));
-                        }
-                        return Err(err);
-                    }
-                }
-                Type::Unknown // Placeholder, won't be used
-            } else {
-                analyze_expr(target, symbols, is_io_context, tracker)?
-            };
-
-            // Collection method inference
-            if let Type::Generic(name, type_args) = &target_ty {
-                if name == "List" {
-                    match method.as_str() {
-                        "get" => {
-                            if !type_args.is_empty() {
-                                return Ok(type_args[0].clone());
-                            }
-                        }
-                        "add" => {
-                            if !type_args.is_empty() {
-                                if let Type::Unknown = type_args[0] {
-                                    if let Some(arg) = args.first() {
-                                        let arg_ty =
-                                            analyze_expr(arg, symbols, is_io_context, tracker)?;
-                                        if let ExprKind::Variable(var_name) = &target.kind {
-                                            let new_ty =
-                                                Type::Generic(name.clone(), vec![arg_ty.clone()]);
-                                            symbols.update(
-                                                var_name,
-                                                Symbol::Variable(new_ty, true, true),
-                                            );
-                                            // Assuming mutable
-                                        }
-                                    }
-                                }
-                            }
-                            return Ok(Type::Bool);
-                        }
-                        "size" => return Ok(Type::Int),
-                        "isEmpty" => return Ok(Type::Bool),
-                        "addAll" | "clear" => return Ok(Type::Bool),
-                        _ => {}
-                    }
-                } else if name == "Map" {
-                    match method.as_str() {
-                        "get" => {
-                            if type_args.len() >= 2 {
-                                return Ok(type_args[1].clone());
-                            }
-                        }
-                        "keys" => {
-                            if type_args.len() >= 2 {
-                                return Ok(Type::Generic(
-                                    "List".to_string(),
-                                    vec![type_args[0].clone()],
-                                ));
-                            }
-                        }
-                        "values" => {
-                            if type_args.len() >= 2 {
-                                return Ok(Type::Generic(
-                                    "List".to_string(),
-                                    vec![type_args[1].clone()],
-                                ));
-                            }
-                        }
-                        "entrySet" => {
-                            if type_args.len() >= 2 {
-                                let entry_type = Type::Generic(
-                                    "Entry".to_string(),
-                                    vec![type_args[0].clone(), type_args[1].clone()],
-                                );
-                                return Ok(Type::Generic("List".to_string(), vec![entry_type]));
-                            }
-                        }
-                        "put" => {
-                            // Infer key and value types if currently Unknown
-                            if type_args.len() >= 2 {
-                                let mut new_args = type_args.clone();
-                                let mut changed = false;
-
-                                if let Type::Unknown = type_args[0] {
-                                    if let Some(arg) = args.first() {
-                                        new_args[0] =
-                                            analyze_expr(arg, symbols, is_io_context, tracker)?;
-                                        changed = true;
-                                    }
-                                }
-                                if let Type::Unknown = type_args[1] {
-                                    if let Some(arg) = args.get(1) {
-                                        new_args[1] =
-                                            analyze_expr(arg, symbols, is_io_context, tracker)?;
-                                        changed = true;
-                                    }
-                                }
-
-                                if changed {
-                                    if let ExprKind::Variable(var_name) = &target.kind {
-                                        let new_ty = Type::Generic(name.clone(), new_args);
-                                        symbols
-                                            .update(var_name, Symbol::Variable(new_ty, true, true));
-                                    }
-                                }
-                            }
-                            return Ok(Type::Bool);
-                        }
-                        "remove" | "containsKey" | "contains" => return Ok(Type::Bool),
-                        "size" => return Ok(Type::Int),
-                        "putAll" | "clear" => return Ok(Type::Bool),
-                        _ => {}
-                    }
-                } else if name == "Set" {
-                    // println!("DEBUG: Analyzing Set method '{}'", method);
-                    match method.as_str() {
-                        "add" => {
-                            // Infer element type if currently Unknown
-                            if !type_args.is_empty() {
-                                if let Type::Unknown = type_args[0] {
-                                    if let Some(arg) = args.first() {
-                                        let arg_ty =
-                                            analyze_expr(arg, symbols, is_io_context, tracker)?;
-                                        if let ExprKind::Variable(var_name) = &target.kind {
-                                            let new_ty =
-                                                Type::Generic(name.clone(), vec![arg_ty.clone()]);
-                                            symbols.update(
-                                                var_name,
-                                                Symbol::Variable(new_ty, true, true),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            return Ok(Type::Bool);
-                        }
-                        "remove" | "contains" | "addAll" | "clear" => return Ok(Type::Bool),
-                        "size" => return Ok(Type::Int),
-                        "values" => {
-                            if !type_args.is_empty() {
-                                return Ok(Type::Generic(
-                                    "List".to_string(),
-                                    vec![type_args[0].clone()],
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if name == "Entry" {
-                    match method.as_str() {
-                        "key" => {
-                            if type_args.len() >= 2 {
-                                return Ok(type_args[0].clone());
-                            }
-                        }
-                        "value" => {
-                            if type_args.len() >= 2 {
-                                return Ok(type_args[1].clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // Check if calling IO function from non-IO context
-            // 1. Resolve method
-            // For now, simple lookup if target is self/implicit
-            let method_name = method.clone();
-
-            // Check for built-in IO functions
-            if method_name == "print" || method_name == "println" {
+            let target_ty = analyze_expr(target, symbols, is_io_context, tracker)?;
+            if method == "askAsync" {
                 if !is_io_context {
-                    return Err(CompileError::from_kind(ErrorKind::IOError {
-                        message: format!(
-                            "Cannot call IO function '{}' from non-IO context",
-                            method_name
-                        ),
-                    })
-                    .with_span(expr.span));
+                    return Err(error("askAsync requires io fun"));
                 }
-                return Ok(Type::Int); // Return type doesn't matter much for now
+                let mut values = vec![target_ty];
+                values.extend(types);
+                return crate::builtins::check(method, &values, symbols)
+                    .map_err(|e| error(e).with_span(expr.span));
             }
-
-            // Hack: Try to find function in symbol table
-            // In a real compiler, we need to resolve type of target, then look up method in that type.
-            // Here we assume global functions or local methods for simplicity of this prototype.
-            if let Some(Symbol::Function(_, _, is_io_target)) = symbols.lookup(&method_name) {
-                if *is_io_target && !is_io_context {
-                    return Err(CompileError::from_kind(ErrorKind::IOError {
-                        message: format!(
-                            "Cannot call IO function '{}' from non-IO context",
-                            method_name
-                        ),
-                    })
-                    .with_span(expr.span));
+            // Mutable collection methods operate only on a caller-owned binding.
+            if let Type::Generic(kind, args) = &target_ty {
+                use Type::*;
+                let mut updated = args.clone();
+                let mut mutation = false;
+                let result = match (
+                    kind.as_str(),
+                    method.as_str(),
+                    args.as_slice(),
+                    types.as_slice(),
+                ) {
+                    ("List" | "Set", "add", [elem], [item]) => {
+                        require(elem, item)?;
+                        if *elem == Unknown {
+                            updated[0] = item.clone();
+                        }
+                        mutation = true;
+                        Some(Bool)
+                    }
+                    ("Map", "put", [key, elem], [k, v]) => {
+                        require(key, k)?;
+                        require(elem, v)?;
+                        if *key == Unknown {
+                            updated[0] = k.clone();
+                        }
+                        if *elem == Unknown {
+                            updated[1] = v.clone();
+                        }
+                        mutation = true;
+                        Some(Bool)
+                    }
+                    ("List", "get", [elem], [Int]) => Some(elem.clone()),
+                    ("Map", "get", [key, elem], [k]) => {
+                        require(key, k)?;
+                        Some(elem.clone())
+                    }
+                    ("Set", "contains", [elem], [item])
+                    | ("Map", "containsKey", [elem, _], [item]) => {
+                        require(elem, item)?;
+                        Some(Bool)
+                    }
+                    ("Map", "keys", [key, _], [])
+                    | ("Map", "values", [_, key], [])
+                    | ("Set", "values", [key], []) => {
+                        Some(Type::generic("List", vec![key.clone()]))
+                    }
+                    ("Map", "entrySet", [key, elem], []) => Some(Type::generic(
+                        "List",
+                        vec![Type::generic("Entry", vec![key.clone(), elem.clone()])],
+                    )),
+                    ("Entry", "key", [key, _], []) | ("Entry", "value", [_, key], []) => {
+                        Some(key.clone())
+                    }
+                    ("List" | "Map" | "Set", "size", _, []) => Some(Int),
+                    ("List" | "Map" | "Set", "isEmpty", _, []) => Some(Bool),
+                    ("Map", "remove", [key, _], [k]) | ("Set", "remove", [key], [k]) => {
+                        require(key, k)?;
+                        mutation = true;
+                        Some(Bool)
+                    }
+                    ("List" | "Map" | "Set", "clear", _, []) => {
+                        mutation = true;
+                        Some(Bool)
+                    }
+                    ("List" | "Set", "addAll", _, [other]) | ("Map", "putAll", _, [other]) => {
+                        require(&target_ty, other)?;
+                        mutation = true;
+                        Some(Bool)
+                    }
+                    _ => None,
+                };
+                if let Some(result) = result {
+                    if mutation {
+                        let ExprKind::Variable(name) = &target.kind else {
+                            return Err(error("Mutating a collection requires a mutable binding"));
+                        };
+                        if !matches!(symbols.lookup(name), Some(Symbol::Variable(_, true, true))) {
+                            return Err(error(format!("{name} is immutable")));
+                        }
+                        symbols.update(
+                            name,
+                            Symbol::Variable(Type::generic(kind, updated), true, true),
+                        );
+                    }
+                    return known(&result);
                 }
             }
-
-            Ok(Type::Int)
+            Err(CompileError::from_kind(ErrorKind::UnknownMethod {
+                method: method.clone(),
+                ty: target_ty.name(),
+            })
+            .with_span(expr.span))
         }
-        ExprKind::Ask { target, message } => {
-            // Check: ask() can only be used in IO context
+        ExprKind::Ask { target, message } | ExprKind::Send { target, message } => {
             if !is_io_context {
-                return Err(CompileError::from_kind(ErrorKind::IOError {
-                    message: "Cannot use 'ask' in a pure function. Use 'io fun' instead."
-                        .to_string(),
-                })
-                .with_span(expr.span));
+                return Err(error("Sending an actor request requires io fun").with_span(expr.span));
             }
-
-            let target_ty = analyze_expr(target, symbols, is_io_context, tracker)?;
-            let _msg_ty = analyze_expr(message, symbols, is_io_context, tracker)?;
-
-            if let Type::ActorRef(_) = target_ty {
-                // Relaxed check: allow any message type for now
+            if matches!(expr.kind, ExprKind::Ask { .. })
+                && matches!(&target.kind,ExprKind::Call(_,method,_) if method=="selfRef")
+            {
+                return Err(error("Cannot wait for a request to this actor").with_span(expr.span));
+            }
+            let receiver = analyze_expr(target, symbols, is_io_context, tracker)?;
+            let request = analyze_expr(message, symbols, is_io_context, tracker)?;
+            let reply = symbols
+                .reply(&receiver, &request)
+                .map_err(|e| error(e).with_span(expr.span))?;
+            if matches!(expr.kind, ExprKind::Ask { .. }) {
+                Ok(reply)
             } else {
-                return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                    expected: "ActorRef".to_string(),
-                    found: format!("{:?}", target_ty),
-                })
-                .with_span(target.span));
+                Ok(Type::Unit)
             }
-
-            Ok(Type::Unknown) // ask returns a value (placeholder)
-        }
-        ExprKind::Send { target, message } => {
-            // Check: send() can only be used in IO context
-            if !is_io_context {
-                return Err(CompileError::from_kind(ErrorKind::IOError {
-                    message: "Cannot use 'send' in a pure function. Use 'io fun' instead."
-                        .to_string(),
-                })
-                .with_span(expr.span));
-            }
-
-            let target_ty = analyze_expr(target, symbols, is_io_context, tracker)?;
-            let _msg_ty = analyze_expr(message, symbols, is_io_context, tracker)?;
-
-            if let Type::ActorRef(_) = target_ty {
-                // Relaxed check: allow any message type for now
-            } else {
-                return Err(CompileError::from_kind(ErrorKind::TypeMismatch {
-                    expected: "ActorRef".to_string(),
-                    found: format!("{:?}", target_ty),
-                })
-                .with_span(target.span));
-            }
-
-            Ok(Type::Unit) // send returns Unit/Int (0)
         }
         ExprKind::Construct {
             name,
             args,
             field_names: _,
         } => {
+            if system_event(name) {
+                return Err(error(format!("{name} is a runtime event")).with_span(expr.span));
+            }
             // Validate that 'name' is a registered data message
             match symbols.lookup(name) {
                 Some(Symbol::DataMessage(fields)) => {
@@ -1303,7 +1363,6 @@ fn analyze_expr(
                             Ok(arg_type) => {
                                 let expected_type = &fields[i].1;
                                 if !check_type_compatibility(&arg_type, expected_type) {
-                                    println!("DEBUG: TypeMismatch in Construct. Expected: {:?}, Found: {:?}", expected_type, arg_type);
                                     errors.push(
                                         CompileError::from_kind(ErrorKind::TypeMismatch {
                                             expected: format!("{:?}", expected_type),
@@ -1348,10 +1407,15 @@ fn analyze_expr(
             // Validate that actor_type is a registered actor
             match symbols.lookup(actor_type) {
                 Some(Symbol::Actor(_)) => {
-                    // Validate args
-                    for arg in args {
-                        analyze_expr(arg, symbols, is_io_context, tracker)?;
+                    if !is_io_context {
+                        return Err(error("spawn requires io fun").with_span(expr.span));
                     }
+                    let actual: Vec<_> = args
+                        .iter()
+                        .map(|a| analyze_expr(a, symbols, is_io_context, tracker))
+                        .collect::<Result<_, _>>()?;
+                    arguments(&symbols.constructors[actor_type], &actual)
+                        .map_err(|e| e.with_span(expr.span))?;
                     // Return ActorRef<actor_type>
                     Ok(Type::ActorRef(Box::new(Type::UserDefined(
                         actor_type.clone(),

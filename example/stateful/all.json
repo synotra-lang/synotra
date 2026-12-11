@@ -1,0 +1,81 @@
+[
+  {
+    "at": 10,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Observation",
+        "fields": {
+          "version": {
+            "ConstInt": 1
+          },
+          "reading": {
+            "ConstInt": 3
+          }
+        }
+      }
+    }
+  },
+  {
+    "at": 10,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Observation",
+        "fields": {
+          "version": {
+            "ConstInt": 2
+          },
+          "reading": {
+            "ConstInt": 4
+          }
+        }
+      }
+    }
+  },
+  {
+    "at": 20,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Inspect",
+        "fields": {
+          "label": {
+            "ConstString": "before"
+          }
+        }
+      }
+    }
+  },
+  {
+    "at": 30,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Observation",
+        "fields": {
+          "version": {
+            "ConstInt": 3
+          },
+          "reading": {
+            "ConstInt": 5
+          }
+        }
+      }
+    }
+  },
+  {
+    "at": 40,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Inspect",
+        "fields": {
+          "label": {
+            "ConstString": "after"
+          }
+        }
+      }
+    }
+  }
+]

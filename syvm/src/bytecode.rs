@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrProgram {
     pub actors: Vec<IrActor>,
+    #[serde(default)]
+    pub messages: std::collections::BTreeMap<String, Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrActor {
     pub name: String,
     pub fields: Vec<String>,
+    #[serde(default)]
+    pub field_types: std::collections::BTreeMap<String, String>,
     pub handlers: Vec<IrHandler>,
 }
 
@@ -86,6 +90,14 @@ pub enum Instruction {
         target: Value,
         message: Value,
     },
+    LoadState {
+        result: usize,
+        field: String,
+    },
+    StoreState {
+        field: String,
+        value: Value,
+    },
     Exit,
 }
 
@@ -96,53 +108,8 @@ pub enum Terminator {
     JumpCond(Value, usize, usize), // cond, true_block, false_block
 }
 
-use serde::{Deserializer, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-
-#[derive(Debug)]
-pub enum FutureState {
-    Pending(Receiver<Value>),
-    Resolved(Box<Value>),
-}
-
-#[derive(Debug, Clone)]
-pub struct RuntimeFuture(pub Arc<Mutex<FutureState>>);
-
-impl PartialEq for RuntimeFuture {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for RuntimeFuture {}
-
-impl Hash for RuntimeFuture {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-impl Serialize for RuntimeFuture {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_none()
-    }
-}
-
-impl<'de> Deserialize<'de> for RuntimeFuture {
-    fn deserialize<D>(_deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        use serde::de::Error;
-        Err(D::Error::custom("RuntimeFuture cannot be deserialized"))
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Value {
@@ -151,17 +118,20 @@ pub enum Value {
     ConstBool(bool),
     Local(usize), // Local variable index
     #[serde(skip)]
-    Future(RuntimeFuture),
+    Future(u64),
+    ConstFloat32(u32),
+    ConstFloat64(u64),
+    Buffer(crate::compute::Buffer),
 
     // Collections
     List(Vec<Value>),
-    Map(HashMap<Value, Value>),
-    Set(HashSet<Value>),
+    Map(#[serde(with = "ordered_map")] HashMap<Value, Value>),
+    Set(#[serde(with = "ordered_set")] HashSet<Value>),
 
     // Structured Messages
     Message {
         type_name: String,
-        fields: HashMap<String, Box<Value>>,
+        fields: std::collections::BTreeMap<String, Box<Value>>,
     },
     ActorRef(String),              // Actor ID
     Entry(Box<Value>, Box<Value>), // Key, Value
@@ -170,6 +140,9 @@ pub enum Value {
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
+            Value::ConstFloat32(bits) => bits.hash(state),
+            Value::ConstFloat64(bits) => bits.hash(state),
+            Value::Buffer(buffer) => buffer.hash(state),
             Value::ConstInt(i) => {
                 0u8.hash(state);
                 i.hash(state);
@@ -199,10 +172,10 @@ impl Hash for Value {
                 type_name.hash(state);
             }
             Value::Map(_) => {
-                panic!("Cannot hash Map");
+                10u8.hash(state);
             }
             Value::Set(_) => {
-                panic!("Cannot hash Set");
+                11u8.hash(state);
             }
             Value::ActorRef(id) => {
                 7u8.hash(state);
@@ -214,5 +187,101 @@ impl Hash for Value {
                 v.hash(state);
             }
         }
+    }
+}
+
+// Checkpoint JSON stores maps as key-value pairs, because language keys can be
+// structured values. Canonical ordering also defines deterministic iteration.
+pub fn sorted_values<'a, T>(
+    values: impl Iterator<Item = (&'a Value, T)>,
+) -> Result<Vec<(&'a Value, T)>, serde_json::Error> {
+    let mut ordered = values
+        .map(|(key, value)| Ok((serde_json::to_vec(key)?, key, value)))
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(ordered
+        .into_iter()
+        .map(|(_, key, value)| (key, value))
+        .collect())
+}
+mod ordered_map {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        map: &HashMap<Value, Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        sorted_values(map.iter())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<Value, Value>, D::Error> {
+        let entries = Vec::<(Value, Value)>::deserialize(d)?;
+        let mut result = HashMap::with_capacity(entries.len());
+        for (key, value) in entries {
+            if result.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("duplicate map key"));
+            }
+        }
+        Ok(result)
+    }
+}
+mod ordered_set {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        set: &HashSet<Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // Stable across HashSet seeds and across controller processes.
+        let values =
+            sorted_values(set.iter().map(|v| (v, ()))).map_err(serde::ser::Error::custom)?;
+        values
+            .into_iter()
+            .map(|(key, ())| key)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashSet<Value>, D::Error> {
+        let values = Vec::<Value>::deserialize(d)?;
+        let len = values.len();
+        let set = values.into_iter().collect::<HashSet<_>>();
+        if set.len() != len {
+            return Err(serde::de::Error::custom("duplicate set entry"));
+        }
+        Ok(set)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checkpoint_orders_composite_keys_independently_of_insertion_order() {
+        let key = Value::Message {
+            type_name: "Key".into(),
+            fields: [("k".into(), Box::new(Value::ConstInt(1)))]
+                .into_iter()
+                .collect(),
+        };
+        let other = Value::List(vec![Value::ConstInt(2)]);
+        let entries = [(key.clone(), other.clone()), (other, key)];
+        let make = |reverse: bool| {
+            let mut map = HashMap::new();
+            for i in if reverse { [1, 0] } else { [0, 1] } {
+                let (k, v) = &entries[i];
+                map.insert(
+                    k.clone(),
+                    Value::Set([k.clone(), v.clone()].into_iter().collect()),
+                );
+            }
+            Value::Map(map)
+        };
+        let snapshot = serde_json::to_vec(&make(false)).unwrap();
+        assert_eq!(snapshot, serde_json::to_vec(&make(true)).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&snapshot).unwrap(),
+            make(false)
+        );
     }
 }

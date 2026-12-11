@@ -5,12 +5,15 @@ use std::hash::{Hash, Hasher};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrProgram {
     pub actors: Vec<IrActor>,
+    pub messages: std::collections::BTreeMap<String, Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrActor {
     pub name: String,
     pub fields: Vec<String>,
+    #[serde(default)]
+    pub field_types: std::collections::BTreeMap<String, String>,
     pub handlers: Vec<IrHandler>,
 }
 
@@ -31,6 +34,14 @@ pub struct BasicBlock {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Instruction {
+    LoadState {
+        result: usize,
+        field: String,
+    },
+    StoreState {
+        field: String,
+        value: Value,
+    },
     Assign(usize, Value), // Local index, Value
     BinOp {
         result: usize, // Local index
@@ -101,6 +112,7 @@ pub enum Terminator {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Value {
     ConstInt(i64),
+    ConstFloat64(u64),
     ConstString(String),
     ConstBool(bool),
     Local(usize), // Local variable index
@@ -121,6 +133,10 @@ pub enum Value {
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
+            Value::ConstFloat64(bits) => {
+                10u8.hash(state);
+                bits.hash(state);
+            }
             Value::ConstInt(i) => {
                 0u8.hash(state);
                 i.hash(state);

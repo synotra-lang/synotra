@@ -17,7 +17,11 @@ fn parse_expr_from_tokens(tokens: &[Token]) -> Result<Expr, String> {
     }
 
     let mut pos = 0;
-    parse_comparison(tokens, &mut pos)
+    let result = parse_comparison(tokens, &mut pos)?;
+    if pos != tokens.len() {
+        return Err("Unexpected tokens in interpolation".into());
+    }
+    Ok(result)
 }
 
 fn parse_comparison(tokens: &[Token], pos: &mut usize) -> Result<Expr, String> {
@@ -168,6 +172,13 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Result<Expr, String> {
     let dummy_span = Span::new(0, 0);
 
     match &tokens[*pos] {
+        Token::Float64(bits) => {
+            *pos += 1;
+            Ok(Expr {
+                kind: ExprKind::Literal(Literal::Float64(*bits)),
+                span: dummy_span,
+            })
+        }
         Token::Int(i) => {
             *pos += 1;
             Ok(Expr {
@@ -231,6 +242,43 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Result<Expr, String> {
                 }
             }
 
+            if tokens.get(*pos) == Some(&Token::LParen) {
+                *pos += 1;
+                let mut args = Vec::new();
+                if tokens.get(*pos) != Some(&Token::RParen) {
+                    loop {
+                        args.push(parse_comparison(tokens, pos)?);
+                        if tokens.get(*pos) != Some(&Token::Comma) {
+                            break;
+                        }
+                        *pos += 1;
+                    }
+                }
+                if tokens.get(*pos) != Some(&Token::RParen) {
+                    return Err("Expected ')'".into());
+                }
+                *pos += 1;
+                let kind = if name.starts_with(char::is_uppercase) {
+                    ExprKind::Construct {
+                        name,
+                        args,
+                        field_names: vec![],
+                    }
+                } else {
+                    ExprKind::Call(
+                        Box::new(Expr {
+                            kind: ExprKind::Variable("$scope".to_owned()),
+                            span: dummy_span,
+                        }),
+                        name,
+                        args,
+                    )
+                };
+                return Ok(Expr {
+                    kind,
+                    span: dummy_span,
+                });
+            }
             Ok(Expr {
                 kind: ExprKind::Variable(name),
                 span: dummy_span,
@@ -252,7 +300,7 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Result<Expr, String> {
 
 pub fn parser() -> impl Parser<Token, Program, Error = Simple<Token>> {
     let ident = select! { Token::Ident(ident) => ident };
-    let int_lit = select! { Token::Int(i) => Literal::Int(i) };
+    let int_lit = select! { Token::Int(i) => Literal::Int(i), Token::Float64(bits) => Literal::Float64(bits) };
     let str_lit = select! { Token::String(s) => s };
 
     let type_parser = recursive(|type_parser| {
@@ -265,9 +313,12 @@ pub fn parser() -> impl Parser<Token, Program, Error = Simple<Token>> {
                     .or_not(),
             )
             .map(|(name, args)| match name.as_str() {
-                "Int" => Type::Int,
-                "String" => Type::String,
-                "Bool" => Type::Bool,
+                "Float32" if args.is_none() => Type::Float32,
+                "Float64" if args.is_none() => Type::Float64,
+                "Buffer" if args.is_none() => Type::Buffer,
+                "Int" if args.is_none() => Type::Int,
+                "String" if args.is_none() => Type::String,
+                "Bool" if args.is_none() => Type::Bool,
                 "ActorRef" => {
                     // ActorRef<MessageType>
                     if let Some(mut args) = args {
@@ -292,7 +343,18 @@ pub fn parser() -> impl Parser<Token, Program, Error = Simple<Token>> {
 
     let expr = recursive(|expr| {
         let atom = choice((
-            int_lit.map(|l| ExprKind::Literal(l)),
+            just(Token::Minus)
+                .or_not()
+                .then(int_lit)
+                .map(|(minus, lit)| {
+                    ExprKind::Literal(match (minus, lit) {
+                        (Some(_), Literal::Int(i)) => Literal::Int(-i),
+                        (Some(_), Literal::Float64(bits)) => {
+                            Literal::Float64((-f64::from_bits(bits)).to_bits())
+                        }
+                        (_, lit) => lit,
+                    })
+                }),
             just(Token::True).to(ExprKind::Literal(Literal::Bool(true))),
             just(Token::False).to(ExprKind::Literal(Literal::Bool(false))),
             str_lit.map(|s| {
@@ -341,7 +403,7 @@ pub fn parser() -> impl Parser<Token, Program, Error = Simple<Token>> {
                                 s[expr_start..expr_end].to_string().replace("\\\"", "\"");
 
                             // Tokenize the expression
-                            let mut lexer = LexToken::lexer(&expr_str);
+                            let lexer = LexToken::lexer(&expr_str);
                             let tokens: Vec<LexToken> = lexer.filter_map(|t| t.ok()).collect();
 
                             // Parse the expression from tokens
@@ -455,7 +517,7 @@ pub fn parser() -> impl Parser<Token, Program, Error = Simple<Token>> {
                                 } else {
                                     ExprKind::Call(
                                         Box::new(Expr {
-                                            kind: ExprKind::Variable("self".to_string()),
+                                            kind: ExprKind::Variable("$scope".to_string()),
                                             span: Span::new(start, start + 4),
                                         }),
                                         name,

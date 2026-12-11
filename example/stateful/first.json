@@ -1,0 +1,36 @@
+[
+  {
+    "at": 10,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Observation",
+        "fields": {
+          "version": {
+            "ConstInt": 1
+          },
+          "reading": {
+            "ConstInt": 3
+          }
+        }
+      }
+    }
+  },
+  {
+    "at": 10,
+    "target": "main",
+    "message": {
+      "Message": {
+        "type_name": "Observation",
+        "fields": {
+          "version": {
+            "ConstInt": 2
+          },
+          "reading": {
+            "ConstInt": 4
+          }
+        }
+      }
+    }
+  }
+]

@@ -1,5 +1,7 @@
 # Synotra実用化に向けて致命的な欠陥
 
+> Historical assessment of commit `e26f814`. For the implemented actor, numeric and recovery APIs, see [the runtime guide](docs/stateful-runtime.md).
+
 ## 🔴 **致命的レベル（これがないと実用不可）**
 
 ### 1. エラーハンドリング機構が完全に欠如
